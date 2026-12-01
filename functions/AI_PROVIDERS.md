@@ -2,7 +2,7 @@
 
 `wykop-index` uses OpenRouter first for sentiment analysis. If that request fails
 or returns invalid output, it falls back to Gemini and its bounded retries.
-The default OpenRouter sentiment model is `nvidia/nemotron-3.5-super-vl:free`.
+The default OpenRouter sentiment model is `baidu/ernie-5.5-flash-preview:free`.
 All `wykop-post` mention replies
 use Gemini, including text-only threads. Tomek YouTube analysis also stays on
 Gemini and is optional: a video-analysis failure does not block the daily index.
@@ -50,7 +50,7 @@ limited to the frontend or unrelated root documentation do not deploy functions.
 
 1. To select a different free model, set **`OPENROUTER_MODEL`** under
    **Settings > Secrets and variables > Actions > Variables**. Leave the variable
-   unset or empty to use `nvidia/nemotron-3.5-super-vl:free`.
+   unset or empty to use `baidu/ernie-5.5-flash-preview:free`.
 2. Reuse the existing GitHub repository secret **`APPWRITE_API_KEY`**. The Appwrite
    project key it contains must have `functions.read`, `functions.write`, and
    `rules.read` for CLI deployment. If the CLI must create or update a function's
@@ -89,7 +89,7 @@ successful Wykop posting.
 
 Editing the GitHub variable alone does **not** update running sentiment analysis: rerun
 the deployment workflow after each change. An empty/unset variable packages the
-default `nvidia/nemotron-3.5-super-vl:free`. This selection takes precedence over
+default `baidu/ernie-5.5-flash-preview:free`. This selection takes precedence over
 any older Appwrite `OPENROUTER_MODEL` value. Outside this workflow, the committed
 `deployment-model.js` placeholder allows the Appwrite environment value to be
 used instead. The functions deploy sequentially; if the second fails, the first
@@ -138,7 +138,7 @@ Idle `wykop-post` polls make no Gemini request.
 Tavily/Brave have their own quotas.
 
 References: [OpenRouter free limits](https://openrouter.ai/collections/free-models),
-[Nemotron 3.5 Super VL](https://openrouter.ai/nvidia/nemotron-3.5-super-vl:free),
+[ERNIE 5.5 Flash Preview](https://openrouter.ai/baidu/ernie-5.5-flash-preview:free),
 [structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs),
 [provider price caps](https://openrouter.ai/docs/guides/routing/provider-selection#max-price).
 
