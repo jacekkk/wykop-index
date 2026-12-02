@@ -7,10 +7,10 @@ import test from 'node:test';
 
 // Run the real entrypoint with isolated SDK stubs and an allowlisted fetch mock.
 // Every request, including Wykop writes, stays inside this test process.
-async function runMentions(t, { comments = [], failures = [], idle = false, noBackupKey = false } = {}) {
+async function runMentions(t, { comments = [], failures = [], idle = false, noBackupKey = false, earningsRun } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const file of ['main.js', 'ai-response.js', 'utils.js']) {
+  for (const file of ['main.js', 'ai-response.js', 'utils.js', 'earnings.js']) {
     await copyFile(new URL(`../wykop-post/src/${file}`, import.meta.url), join(dir, file));
   }
   await writeFile(join(dir, 'package.json'), '{"type":"module"}');
@@ -22,9 +22,15 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
         setKey() { return this; }
       }
       export class TablesDB {
-        async listRows() { return { rows: [] }; }
+        async listRows({ tableId }) {
+          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
+          return { rows: tableId === 'earnings' && run ? [run.doc] : [] };
+        }
+        async updateRow({ data }) {
+          Object.assign(globalThis[Symbol.for('wykop.mention-test')].earningsRun.doc, data);
+        }
       }
-      export const Query = { orderDesc() {}, limit() {} };
+      export const Query = { orderDesc() {}, limit() {}, greaterThanEqual() {} };
     `,
     '@google/genai': `
       export class GoogleGenAI {
@@ -57,7 +63,7 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
     }
   });
   // Avoid time-dependent earnings paths and keep notification freshness deterministic.
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-18T12:00:00Z') });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse(earningsRun?.now ?? '2026-11-18T12:00:00Z') });
   const requests = [], generations = [], logs = [], errors = [];
   const delays = [];
   t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
@@ -67,6 +73,7 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
   });
   const stateKey = Symbol.for('wykop.mention-test');
   globalThis[stateKey] = {
+    earningsRun,
     generate(apiKey, request) {
       generations.push({ apiKey, ...request });
       const failure = failures[generations.length - 1];
@@ -86,6 +93,13 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
   };
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
+    if (earningsRun) {
+      if (url.startsWith('https://api.nasdaq.com/')) return Response.json({ data: { rows: [] } });
+      if (url.startsWith('https://finnhub.io/')) return Response.json({ earningsCalendar: [] });
+      if (url.startsWith('https://fc.yahoo.com') || url.includes('/test/getcrumb')) return new Response(null, { status: 503 });
+      if (url === 'https://wykop.pl/api/v3/entries/survey') return Response.json({ data: { survey_id: 'survey' } });
+      if (url === 'https://wykop.pl/api/v3/entries') return Response.json({ data: { id: 1234 } });
+    }
     if (url === 'https://wykop.pl/api/v3/refresh-token') return Response.json({ data: { token: 'test-token' } });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : [notification] });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=2') return Response.json({ data: [] });
@@ -149,4 +163,20 @@ test('mention retries reuse the primary key when no backup key exists', async t 
 test('an idle poll makes no Gemini or OpenRouter generation request', async t => {
   const { generations } = await runMentions(t, { idle: true });
   assert.equal(generations.length, 0);
+});
+
+test('after the deadline a fully pending preview still produces one results post for its ET date', async t => {
+  const doc = { $id: 'legacy-row', posted: false, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', epsActual: null },
+    { symbol: 'ADSK', date: '2026-11-24', epsActual: null },
+  ]) };
+  const { requests } = await runMentions(t, { idle: true, earningsRun: { now: '2026-11-25T01:05:00Z', doc } });
+  const posts = requests.filter(r => r.url === 'https://wykop.pl/api/v3/entries');
+  assert.equal(posts.length, 1);
+  const content = JSON.parse(posts[0].body).data.content;
+  assert.match(content, /24\.11\.2026/);
+  assert.match(content, /0\/2/);
+  assert.match(content, /DELL[\s\S]+Oczekujemy[\s\S]+ADSK[\s\S]+Oczekujemy/);
+  assert.equal(doc.posted, true);
+  assert.deepEqual(JSON.parse(doc.earnings).map(row => row.symbol), ['DELL', 'ADSK']);
 });

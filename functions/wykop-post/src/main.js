@@ -1,12 +1,11 @@
 import * as sdk from 'node-appwrite';
 import { GoogleGenAI } from '@google/genai';
+import { fetchEarnings, formatEarningsLine } from './earnings.js';
 import { parseRepliesResponse } from './ai-response.js';
 import {
   applyCurrentQuoteGuard,
   buildSearchQuery,
   extractTickerFromSearchResults,
-  formatEps,
-  formatRevenue,
   isCurrentPriceQuestion,
   parseYahooChartQuote,
   parseComment,
@@ -774,12 +773,12 @@ export default async ({ req, res, log: baseLog, error }) => {
     // --- EARNINGS CALENDAR SECTION ---
 
     try {
-      // Use ET date to identify the trading day — US market close is 16:30 ET.
+      // Use ET date to identify the trading day — results polling starts at 16:30 ET.
       // The date string is also used as the Nasdaq API parameter, so it must reflect the ET calendar day.
       const etFormatter = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'America/New_York',
         year: 'numeric', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', hour12: false
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
       });
       const etFormatted = etFormatter.format(nowUTC); // "YYYY-MM-DD, HH:mm"
       const [todayET, etTime] = etFormatted.split(', ');
@@ -787,7 +786,7 @@ export default async ({ req, res, log: baseLog, error }) => {
 
       const minutesSinceClose = (etHour * 60 + etMinute) - (16 * 60 + 30);
       const isAfterClose = minutesSinceClose >= 0;
-      const isWithinRetryWindow = isAfterClose && minutesSinceClose < 60;
+      const isWithinRetryWindow = isAfterClose && etHour < 20;
 
       // Preview window: 9:00–10:59 UTC (5:00–6:59 ET in EDT)
       const utcHour = nowUTC.getUTCHours();
@@ -799,76 +798,7 @@ export default async ({ req, res, log: baseLog, error }) => {
       // Without this, after UTC midnight (still same ET day), the query finds no record and creates a duplicate.
       const minutesSinceMidnightET = etHour * 60 + etMinute;
       const startOfTradingDayUTC = new Date(nowUTC.getTime() - minutesSinceMidnightET * 60 * 1000);
-
-      // Helper: fetch today's top-10 earnings by market cap from Nasdaq, then enrich with Finnhub
-      const fetchEarnings = async () => {
-          // Step 1: Nasdaq — get all companies reporting today, filter and rank by market cap
-          const nasdaqResponse = await fetch(
-            `https://api.nasdaq.com/api/calendar/earnings?date=${todayET}`,
-            { headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json' } }
-          );
-          if (!nasdaqResponse.ok) {
-            throw new Error(`Nasdaq earnings fetch failed: ${nasdaqResponse.status} ${await nasdaqResponse.text()}`);
-          }
-          const nasdaqJson = await nasdaqResponse.json();
-          const rows = nasdaqJson?.data?.rows ?? [];
-          const parseNum = (str) => {
-            if (!str || str === '-' || str === 'N/A') return null;
-            const s = String(str).replace(/[$,]/g, '');
-            const negative = s.startsWith('(') && s.endsWith(')');
-            const n = parseFloat(negative ? s.slice(1, -1) : s);
-            return isNaN(n) ? null : (negative ? -n : n);
-          };
-          const seenNames = new Set();
-          const candidates = rows
-            .map(r => ({ symbol: r.symbol, name: r.name || null, marketCap: parseNum(r.marketCap), time: r.time || null }))
-            .filter(r => r.marketCap != null && r.marketCap >= 10_000_000_000)
-            .sort((a, b) => b.marketCap - a.marketCap)
-            .filter(r => {
-              const key = r.name?.trim().toLowerCase() ?? r.symbol;
-              if (seenNames.has(key)) return false;
-              seenNames.add(key);
-              return true;
-            })
-            .slice(0, 25); // cap Finnhub calls well within the 60/min free tier limit
-
-          if (candidates.length === 0) return [];
-
-          // Step 2: Finnhub — fetch EPS data for each company in parallel
-          const finnhubResults = await Promise.all(
-            candidates.map(async (company) => {
-              try {
-                const url = `https://finnhub.io/api/v1/calendar/earnings?from=${todayET}&to=${todayET}&symbol=${company.symbol}&token=${process.env.FINNHUB_API_KEY}`;
-                const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
-                if (!res.ok) return null;
-                const json = await res.json();
-                return json?.earningsCalendar?.[0] ?? null;
-              } catch {
-                return null;
-              }
-            })
-          );
-
-          return candidates.map((company, i) => {
-            const fh = finnhubResults[i];
-            const epsActual = fh?.epsActual ?? null;
-            const epsEstimated = fh?.epsEstimate ?? null;
-            const surprise = (epsActual !== null && epsEstimated !== null && epsEstimated !== 0)
-              ? (epsActual - epsEstimated) / Math.abs(epsEstimated) * 100
-              : null;
-            return {
-              symbol: company.symbol,
-              name: company.name,
-              date: todayET,
-              marketCap: company.marketCap,
-              time: company.time,
-              epsEstimated,
-              epsActual,
-              surprise,
-              revenueActual: fh?.revenueActual ?? null,
-            };
-          }).filter(r => r.epsEstimated != null);
-      };
+      startOfTradingDayUTC.setUTCSeconds(0, 0);
 
       // Fetch market change data for all symbols in a single YF v7/finance/quote batch call.
       // Returns a Map<symbol, {postMarketChangePct, regularMarketChangePct}>.
@@ -937,19 +867,18 @@ export default async ({ req, res, log: baseLog, error }) => {
           log(`Preview already handled for ${todayET}, skipping.`);
         } else {
           log(`Posting earnings preview for ${todayET}...`);
-          const earningsData = await fetchEarnings();
+          const top10 = await fetchEarnings(todayET, null, { log });
 
-          if (earningsData.length === 0) {
+          if (top10.length === 0) {
             log(`No earnings data for preview on ${todayET}`);
           } else {
-            const top10 = earningsData.slice(0, 10);
             await tablesDB.createRow({
               databaseId: DATABASE_ID,
               tableId: EARNINGS_COLLECTION,
-              rowId: sdk.ID.unique(),
+              rowId: todayET,
               data: { earnings: JSON.stringify(top10), posted: false }
             });
-            log(`Saved earnings record for ${todayET} with ${top10.length} entries (${earningsData.length} total candidates)`);
+            log(`Saved earnings record for ${todayET} with ${top10.length} entries`);
 
             const previewLines = top10.map(entry => {
               const name = entry.name ? ` (${entry.name})` : '';
@@ -970,7 +899,7 @@ export default async ({ req, res, log: baseLog, error }) => {
 
 ${previewLines.join('\n')}
 
-Wyniki pojawią się na tagu po zamknięciu sesji.
+Po zamknięciu sesji sprawdzimy wyniki każdej z tych spółek. Na brakujące dane EPS czekamy do 20:00 czasu nowojorskiego.
 Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.appwrite.network/#earnings).
 
 #gielda #wykopindex #krachsmieciuchindex`;
@@ -1012,19 +941,18 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
         if (!currentDoc) {
           // No morning preview ran — fetch now
           log(`No earnings record for ${todayET}, fetching from Nasdaq + Finnhub...`);
-          const earningsData = await fetchEarnings();
+          const top10 = await fetchEarnings(todayET, null, { log });
 
-          if (earningsData.length === 0) {
+          if (top10.length === 0) {
             log(`No earnings data returned from Nasdaq + Finnhub for ${todayET}`);
           } else {
-            const top10fallback = earningsData.slice(0, 10);
             currentDoc = await tablesDB.createRow({
               databaseId: DATABASE_ID,
               tableId: EARNINGS_COLLECTION,
-              rowId: sdk.ID.unique(),
-              data: { earnings: JSON.stringify(top10fallback), posted: false }
+              rowId: todayET,
+              data: { earnings: JSON.stringify(top10), posted: false }
             });
-            log(`Saved earnings record for ${todayET} with ${top10fallback.length} entries`);
+            log(`Saved earnings record for ${todayET} with ${top10.length} entries`);
           }
         }
 
@@ -1033,64 +961,19 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
             log(`Earnings for ${todayET} already posted, skipping.`);
           } else {
             let currentData = JSON.parse(currentDoc.earnings);
-            const hasActualEPS = (entry) => entry.epsActual !== null;
-
-            if (currentData.some(entry => !hasActualEPS(entry)) && isWithinRetryWindow) {
-              log(`Some entries missing EPS actuals, re-fetching from Nasdaq + Finnhub...`);
-              const freshData = await fetchEarnings();
-              const freshMap = Object.fromEntries(freshData.map(e => [e.symbol, e]));
-
-              currentData = currentData.map(entry => {
-                const fresh = freshMap[entry.symbol];
-                if (!fresh) return entry;
-                return {
-                  ...entry,
-                  epsActual: fresh.epsActual,
-                  epsEstimated: fresh.epsEstimated,
-                  surprise: fresh.surprise,
-                  revenueActual: fresh.revenueActual,
-                };
-              });
-
-              await tablesDB.updateRow({
-                databaseId: DATABASE_ID,
-                tableId: EARNINGS_COLLECTION,
-                rowId: currentDoc.$id,
-                data: {
-                  earnings: JSON.stringify(currentData)
-                }
-              });
+            if (existingDocs.length && currentData.some(entry => !Number.isFinite(entry.epsActual))) {
+              currentData = await fetchEarnings(todayET, currentData, { log });
             }
-
-            const originalSymbols = new Set(currentData.map(e => e.symbol));
-            const completeOriginals = currentData.filter(hasActualEPS);
-            const missingCount = currentData.length - completeOriginals.length;
-
-            if (completeOriginals.length === 0) {
-              if (isWithinRetryWindow) {
-                log(`Entries still missing EPS actuals for ${todayET}, will retry within 1h window.`);
-              } else {
-                log(`Retry window closed and no entries with EPS actuals for ${todayET}, skipping post.`);
-              }
-            } else if (missingCount > 0 && isWithinRetryWindow) {
-              log(`Waiting for retry window to finish before filling gaps (${completeOriginals.length}/${currentData.length} complete).`);
+            const reported = currentData.filter(entry => Number.isFinite(entry.epsActual)).length;
+            if (reported < currentData.length && isWithinRetryWindow) {
+              await tablesDB.updateRow({
+                databaseId: DATABASE_ID, tableId: EARNINGS_COLLECTION, rowId: currentDoc.$id,
+                data: { earnings: JSON.stringify(currentData) },
+              });
+              log(`EPS available for ${reported}/${currentData.length} companies. Checking again until 20:00 ET.`);
             } else {
-              // Retry window closed or all data complete — fill any gaps with next-ranked substitutes then post
-              let postableData = completeOriginals;
-              if (missingCount > 0) {
-                const freshData = await fetchEarnings();
-                const substitutes = freshData
-                  .filter(e => !originalSymbols.has(e.symbol) && hasActualEPS(e))
-                  .slice(0, missingCount);
-                postableData = [...completeOriginals, ...substitutes];
-                if (substitutes.length > 0) {
-                  log(`Replaced ${missingCount} incomplete entries with ${substitutes.length} substitutes: ${substitutes.map(e => e.symbol).join(', ')}`);
-                }
-              }
-              postableData.sort((a, b) => b.marketCap - a.marketCap);
-
-              const marketChangePcts = await fetchMarketChangePcts(postableData.map(e => e.symbol));
-              const postableDataWithAfterMarket = postableData.map(entry => {
+              const marketChangePcts = await fetchMarketChangePcts(currentData.map(e => e.symbol));
+              const resultsWithReaction = currentData.map(entry => {
                 const selectedChangePcts = marketChangePcts.get(entry.symbol) ?? {
                   postMarketChangePct: null,
                   regularMarketChangePct: null,
@@ -1105,43 +988,19 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
                 };
               });
 
-              const formatSignedPct = (value) => {
-                if (value == null || !Number.isFinite(value)) return null;
-                return `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
-              };
-
-              const beat = (actual, est) => actual != null && est != null ? (actual >= est ? '✅' : '❌') : '';
-              const lines = postableDataWithAfterMarket.map(entry => {
-                const label = `[${entry.symbol}](https://finance.yahoo.com/quote/${entry.symbol})${entry.name ? ` (${entry.name})` : ''}`;
-                const surpriseStr = entry.surprise != null
-                  ? (entry.surprise >= 0 ? '+' : '') + entry.surprise.toFixed(2) + '%'
-                  : '';
-                const eps = `EPS **${formatEps(entry.epsActual)}** ${beat(entry.epsActual, entry.epsEstimated)} (est. ${formatEps(entry.epsEstimated)})${surpriseStr ? ' ' + surpriseStr : ''}`;
-                const revActual = formatRevenue(entry.revenueActual);
-                const rev = revActual != null ? `Rev. **${revActual}**` : null;
-                // Pre-market reporters: reaction is in the regular session change vs yesterday's close.
-                // After-hours reporters: reaction is in the post-market change vs today's close.
-                const changeLine = formatSignedPct(entry.changePct) != null ? `Reakcja: **${formatSignedPct(entry.changePct)}**` : null;
-                return `${label}\n${eps}${rev ? '\n' + rev : ''}${changeLine ? '\n' + changeLine : ''}`;
-              });
-
-              const formattedDate = nowUTC.toLocaleString('pl-PL', {
-                year: 'numeric',
-                month: '2-digit',
-                day: '2-digit',
-                timeZone: 'Europe/Warsaw'
-              });
+              const lines = resultsWithReaction.map(formatEarningsLine);
+              const formattedDate = todayET.split('-').reverse().join('.');
 
               const postContent = `**Wyniki kwartalne - ${formattedDate}**
 Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.appwrite.network/#earnings).
 
-_EPS na podstawie danych GAAP._
+Dostępne dane EPS: ${reported}/${currentData.length} spółek.
 
 ${lines.join('\n\n')}
 
 #gielda #wykopindex #krachsmieciuchindex`;
 
-              log(`Posting earnings results for ${postableDataWithAfterMarket.length} companies...`);
+              log(`Posting earnings results for ${resultsWithReaction.length} companies...`);
 
               // Create survey
               let surveyId = null;
@@ -1200,7 +1059,7 @@ ${lines.join('\n\n')}
                 tableId: EARNINGS_COLLECTION,
                 rowId: currentDoc.$id,
                 data: {
-                  earnings: JSON.stringify(postableDataWithAfterMarket),
+                  earnings: JSON.stringify(resultsWithReaction),
                   posted: true
                 }
               });
