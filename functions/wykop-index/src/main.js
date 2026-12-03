@@ -2,8 +2,8 @@ import * as sdk from 'node-appwrite';
 import { InputFile } from 'node-appwrite/file';
 import { GoogleGenAI } from '@google/genai';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { generateJson } from './ai-provider.js';
-import { SENTIMENT_RESPONSE_SCHEMA, parseSentimentResponse } from './ai-response.js';
+import { generateSentiment } from './ai-provider.js';
+import { parseSentimentResponse } from './ai-response.js';
 import {
   formatDateTime,
   parsePosts,
@@ -30,7 +30,7 @@ export default async ({ req, res, log: baseLog, error }) => {
     const tablesDB = new sdk.TablesDB(client);
     const storage = new sdk.Storage(client);
 
-    // Initialize Gemini only for fallback or optional video analysis.
+    // The optional video analysis uses its existing Flash settings.
     const getGemini = () => new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
     });
@@ -45,7 +45,7 @@ export default async ({ req, res, log: baseLog, error }) => {
 
     CRITICAL: You MUST respond with ONLY raw JSON. DO NOT wrap your response in markdown code blocks. DO NOT add any text before or after the JSON. Your entire response must be valid JSON that can be directly parsed.`;
 
-    // Bounded Gemini attempts for sentiment fallback and Tomek video analysis.
+    // Bounded Gemini attempts for Tomek video analysis.
     // Cloudflare manages whole-run retries.
     const maxAttempts = 3;
 
@@ -273,30 +273,22 @@ export default async ({ req, res, log: baseLog, error }) => {
     
     Wpisy: ${JSON.stringify(parsedData)}`;
 
-    let sentimentResult = await generateJson({
-      prompt,
-      systemInstruction,
-      responseSchema: SENTIMENT_RESPONSE_SCHEMA,
-      parseResponse: parseSentimentResponse,
+    const sentimentResult = await generateSentiment({
       log,
-      generateGemini: async () => {
-        let result;
-        await retryWithBackoff(async () => {
-          const response = await getGemini().models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              httpOptions: { timeout: 60_000 },
-              systemInstruction,
-              tools: [{ urlContext: {} }],
-            },
-          });
-          result = parseSentimentResponse(response.text);
+      generate: async (model, apiKey) => {
+        const response = await new GoogleGenAI({ apiKey }).models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            httpOptions: { timeout: 60_000 },
+            systemInstruction,
+            tools: [{ urlContext: {} }],
+          },
         });
-        return result;
+        return parseSentimentResponse(response.text);
       },
     });
-    
+
     if (Array.isArray(sentimentResult.topQuotes)) {
       sentimentResult.topQuotes = JSON.stringify(sentimentResult.topQuotes);
     }

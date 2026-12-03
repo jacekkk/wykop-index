@@ -39,17 +39,6 @@ jobs:
         run: |
           node --check functions/wykop-index/src/main.js
           node --check functions/wykop-post/src/main.js
-      - name: Package the configured OpenRouter sentiment model
-        env:
-          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
-        run: |
-          node --input-type=module <<'NODE'
-          import { writeFile } from 'node:fs/promises';
-          import { resolveOpenRouterModel } from './functions/wykop-index/src/ai-provider.js';
-          const model = resolveOpenRouterModel();
-          await writeFile('functions/wykop-index/src/deployment-model.js', `export default ${JSON.stringify(model)};\n`);
-          console.log(`Deploying OpenRouter-first sentiment model ${model} with Gemini fallback; mentions and Tomek videos use Gemini`);
-          NODE
       - name: Install Appwrite CLI
         run: npm install --global appwrite-cli@28.13.3
       - name: Configure Appwrite deployment credentials
