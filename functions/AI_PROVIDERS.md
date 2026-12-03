@@ -1,9 +1,10 @@
 # AI providers for the Appwrite functions
 
 Daily sentiment tries Gemini 4 Hydrogen, Gemini 3.8 Flash, then Gemini 3.6 Flash.
-Each call uses the same Polish sentiment prompt, URL Context, local JSON
-validation, and 60-second timeout. A capacity error or invalid
-response advances to the next model. Exhausting all three fails the execution
+Each call uses the same Polish sentiment prompt, URL Context, and local JSON
+validation. Hydrogen has a 90-second timeout per sentiment call. Both Flash
+models have a 60-second timeout. A capacity error or invalid response
+advances to the next model. Exhausting all three fails the execution
 before publication so the existing Cloudflare retry schedule applies.
 
 Use the Appwrite secret `GEMINI_API_KEY` for both functions. Daily sentiment
@@ -18,8 +19,10 @@ model sequence.
 Tomek video analysis tries Hydrogen, then 3.8 Flash. It skips each of those
 models that returned a 503 during sentiment and adds 3.6 Flash as the final
 option when either was skipped. Each selected model tries the primary key
-before the distinct backup key, with up to four calls total. If all attempts
-fail, the daily index can still publish without the video analysis.
+before the distinct backup key, with up to four calls at 60 seconds each. If all
+attempts fail, the daily index can still publish without the video analysis.
+The configured Gemini timeouts total up to 11 minutes across sentiment and video,
+leaving four minutes of the Appwrite execution limit for other work.
 
 On `wykop-post`, `GEMINI_MODEL` and `GEMINI_FALLBACK_MODEL` override the mention defaults
 `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite`. A 429 tries the same

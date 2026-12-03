@@ -245,7 +245,7 @@ export default async ({ req, res, log: baseLog, error }) => {
           model,
           contents: prompt,
           config: {
-            httpOptions: { timeout: 60_000 },
+            httpOptions: { timeout: model === 'gemini-4-hydrogen' ? 90_000 : 60_000 },
             systemInstruction,
             tools: [{ urlContext: {} }],
           },

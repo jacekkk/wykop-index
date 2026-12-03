@@ -131,6 +131,7 @@ test('index uses Hydrogen sentiment with URL context and also sends Tomek video 
   const [analysis] = result.sentimentGenerations;
   assert.equal(analysis.model, 'gemini-4-hydrogen');
   assert.equal(analysis.apiKey, 'test-gemini');
+  assert.equal(analysis.config.httpOptions.timeout, 90_000);
   assert.deepEqual(analysis.config.tools, [{ urlContext: {} }]);
   const video = result.videoGenerations[0];
   assert.equal(video.apiKey, 'test-gemini');
@@ -153,6 +154,7 @@ test('Tomek uses 3.6 Flash when sentiment received a 503 from both preferred mod
   const result = await runIndex(t, { sentimentFailures: [apiError(503), apiError(503)] });
   assert.deepEqual(result.errors, []);
   assert.deepEqual(calls(result.sentimentGenerations), [[hydrogen, primaryKey], [flash38, primaryKey], [flash36, primaryKey]]);
+  assert.deepEqual(result.sentimentGenerations.map(call => call.config.httpOptions.timeout), [90_000, 60_000, 60_000]);
   assert.deepEqual(calls(result.videoGenerations), [[flash36, primaryKey]]);
 });
 
@@ -162,6 +164,7 @@ test('a sentiment 503 on the Hydrogen backup key skips Hydrogen for Tomek', asyn
     videoFailures: [apiError(429), apiError(503), apiError(429)],
   });
   assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.sentimentGenerations.map(call => call.config.httpOptions.timeout), [90_000, 90_000, 60_000]);
   assert.deepEqual(calls(result.videoGenerations), [
     [flash38, primaryKey], [flash38, backupKey], [flash36, primaryKey], [flash36, backupKey],
   ]);
