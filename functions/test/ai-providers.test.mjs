@@ -31,6 +31,22 @@ test('Gemini replies still pass through the current-price guard', () => {
   assert.match(guarded[0].reply, /Nie udało mi się zweryfikować/);
 });
 
+test('the price guard uses the correct mention when multiple users ask in one thread', () => {
+  const common = { post: { id: '123' }, searchResultsRetrievedAt: '2026-12-03T19:10:00Z' };
+  const quote = { price: 100, symbol: 'XTB.WA', observedAt: '2026-12-03T19:09:00Z', currency: 'PLN' };
+  const notifications = [
+    { ...common, replyToUsername: 'first', questionToAnswer: 'Jaka jest aktualna cena XTB?', currentQuote: quote },
+    { ...common, replyToUsername: 'second', questionToAnswer: 'Jaka jest aktualna cena Orlenu?', currentQuote: null },
+    { ...common, replyToUsername: 'third', questionToAnswer: 'Co myślisz o wynikach?' },
+  ];
+  const result = applyCurrentQuoteGuard([
+    { postId: '123', username: 'second', reply: 'Cena to 999 PLN.' },
+    { postId: '123', username: 'third', reply: 'Spółka poprawiła marże.' },
+  ], notifications);
+  assert.match(result[0].reply, /Nie udało mi się zweryfikować/);
+  assert.equal(result[1].reply, 'Spółka poprawiła marże.');
+});
+
 function runSentiment(env, failures) {
   const calls = [], logs = [];
   const result = generateSentiment({

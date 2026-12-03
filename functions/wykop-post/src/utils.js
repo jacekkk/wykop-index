@@ -114,13 +114,16 @@ export const parseYahooChartQuote = (ticker, quoteJson) => {
 };
 
 export const applyCurrentQuoteGuard = (replies, notifications) => replies.map((reply) => {
-  const notification = notifications.find((item) =>
-    String(item.post.id) === String(reply.postId) && isCurrentPriceQuestion(item.questionToAnswer)
-  );
+  const thread = notifications.filter(item => String(item.post.id) === String(reply.postId));
+  const candidates = thread.filter(item => item.replyToUsername === reply.username);
+  const notification = candidates.length === 1
+    ? candidates[0]
+    : candidates.find((item) => item.questionToAnswer?.trim() === reply.post?.trim());
 
-  if (!notification) return reply;
+  if (!isCurrentPriceQuestion(notification?.questionToAnswer) &&
+      (notification || !thread.some((item) => isCurrentPriceQuestion(item.questionToAnswer)))) return reply;
 
-  const quote = notification.currentQuote;
+  const quote = notification?.currentQuote;
   if (!quote) {
     return {
       ...reply,

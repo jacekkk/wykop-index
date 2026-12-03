@@ -15,11 +15,17 @@ rejected credential is dropped for the rest of the execution. Keys in the
 same Google project share rate limits. Each scheduled execution starts a fresh
 model sequence.
 
-Tomek video analysis and all mention replies use `GEMINI_MODEL` (default
-`gemini-3.8-flash`) and `GEMINI_FALLBACK_MODEL` (default `gemini-3.6-flash`).
-Tomek uses the primary key and its optional analysis may be skipped on failure.
-Mention replies use their existing key rotation with the optional
-`GEMINI_BACKUP_API_KEY` on `wykop-post`.
+Tomek video analysis uses `GEMINI_MODEL` (default `gemini-3.8-flash`) and
+`GEMINI_FALLBACK_MODEL` (default `gemini-3.6-flash`). It uses the primary
+key and may be skipped on failure.
+
+On `wykop-post`, those variables override the mention defaults
+`gemini-3.5-flash-lite` and `gemini-3.1-flash-lite`. A 429 tries the same
+model with the distinct backup key when configured. A 503 advances to the
+next model. Each batch prepares attachments once and allows up to four
+model calls, each up to 45 seconds. Gemini generation has a deadline four
+minutes after the function starts, leaving one minute of the configured
+Appwrite timeout for publication and bookkeeping.
 
 ## Deploy from GitHub
 
