@@ -1,6 +1,8 @@
 import * as sdk from 'node-appwrite';
 import { GoogleGenAI } from '@google/genai';
 import { fetchEarnings, formatEarningsLine } from './earnings.js';
+import { earningsData, publishEarnings, readEarnings, saveEarnings } from './earnings-publishing.js';
+import { backfillPublishedEarnings } from './earnings-backfill.js';
 import { parseRepliesResponse } from './ai-response.js';
 import {
   applyCurrentQuoteGuard,
@@ -17,6 +19,7 @@ const REPLIES_COLLECTION = 'replies';
 const SENTIMENT_COLLECTION = 'sentiment';
 const SUBSCRIBERS_COLLECTION = 'subscribers';
 const EARNINGS_COLLECTION = 'earnings';
+const earningsLocation = { databaseId: DATABASE_ID, tableId: EARNINGS_COLLECTION };
 
 export default async ({ req, res, log: baseLog, error }) => {
   try {
@@ -763,11 +766,33 @@ export default async ({ req, res, log: baseLog, error }) => {
 
       log(`ET date: ${todayET}, ET time: ${etHour}:${String(etMinute).padStart(2, '0')}, isAfterClose: ${isAfterClose}, minutesSinceClose: ${minutesSinceClose}, isWithinRetryWindow: ${isWithinRetryWindow}, isPreviewTime: ${isPreviewTime}`);
 
-      // Align the DB query boundary to midnight of the ET trading day, not UTC midnight.
-      // Without this, after UTC midnight (still same ET day), the query finds no record and creates a duplicate.
-      const minutesSinceMidnightET = etHour * 60 + etMinute;
-      const startOfTradingDayUTC = new Date(nowUTC.getTime() - minutesSinceMidnightET * 60 * 1000);
-      startOfTradingDayUTC.setUTCSeconds(0, 0);
+      const listRecent = async () => (await tablesDB.listRows({
+        ...earningsLocation,
+        queries: [
+          sdk.Query.greaterThanEqual('$createdAt', new Date(nowUTC.getTime() - 40 * 60 * 60_000).toISOString()),
+          sdk.Query.orderDesc('$createdAt'),
+          sdk.Query.limit(5),
+        ],
+      })).rows;
+      const publicationOptions = { tablesDB, location: earningsLocation, token: wykopToken, log };
+
+      let currentDoc;
+      if (isPreviewTime || isAfterClose) {
+        const recent = await listRecent();
+        currentDoc = recent.find(row => row.$id === todayET) ??
+          recent.find(row => readEarnings(row).rows[0]?.date === todayET);
+        if (!currentDoc) {
+          const roster = await fetchEarnings(todayET, null, { log });
+          if (roster.length) {
+            currentDoc = await tablesDB.createRow({
+              ...earningsLocation,
+              rowId: todayET,
+              data: { earnings: earningsData(roster, {}), posted: false },
+            });
+            log(`Saved earnings record for ${todayET} with ${roster.length} entries`);
+          }
+        }
+      }
 
       // Fetch market change data for all symbols in a single YF v7/finance/quote batch call.
       // Returns a Map<symbol, {postMarketChangePct, regularMarketChangePct}>.
@@ -779,14 +804,15 @@ export default async ({ req, res, log: baseLog, error }) => {
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
           // YF getcrumb requires a valid session cookie — establish one first via fc.yahoo.com
-          const sessionResponse = await fetch('https://fc.yahoo.com', { headers: { 'User-Agent': UA } });
+          const signal = AbortSignal.timeout(5000);
+          const sessionResponse = await fetch('https://fc.yahoo.com', { headers: { 'User-Agent': UA }, signal });
           const setCookies = typeof sessionResponse.headers.getSetCookie === 'function'
             ? sessionResponse.headers.getSetCookie()
             : [sessionResponse.headers.get('set-cookie') ?? ''];
           const cookieHeader = setCookies.map(c => c.split(';')[0]).filter(Boolean).join('; ');
 
           const crumbResponse = await fetch('https://query2.finance.yahoo.com/v1/test/getcrumb', {
-            headers: { 'Accept': 'text/plain', 'User-Agent': UA, 'Cookie': cookieHeader }
+            headers: { 'Accept': 'text/plain', 'User-Agent': UA, 'Cookie': cookieHeader }, signal
           });
           if (!crumbResponse.ok) {
             log(`YF getcrumb failed: ${crumbResponse.status}`);
@@ -798,7 +824,7 @@ export default async ({ req, res, log: baseLog, error }) => {
           const quoteUrl = `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${symbolsParam}&fields=regularMarketPrice%2CregularMarketChangePercent%2CpostMarketPrice%2CpostMarketChangePercent%2CpreMarketPrice%2CpreMarketChangePercent&crumb=${encodeURIComponent(crumb)}`;
 
           const quoteResponse = await fetch(quoteUrl, {
-            headers: { 'Accept': 'application/json', 'User-Agent': UA, 'Cookie': cookieHeader }
+            headers: { 'Accept': 'application/json', 'User-Agent': UA, 'Cookie': cookieHeader }, signal
           });
           if (!quoteResponse.ok) {
             log(`YF v7/finance/quote batch failed: ${quoteResponse.status}`);
@@ -821,48 +847,23 @@ export default async ({ req, res, log: baseLog, error }) => {
       };
 
       // --- MORNING PREVIEW (9:00–10:59 UTC) ---
-      if (isPreviewTime) {
-        const existingDocs = (await tablesDB.listRows({
-          databaseId: DATABASE_ID,
-          tableId: EARNINGS_COLLECTION,
-          queries: [
-            sdk.Query.greaterThanEqual('$createdAt', startOfTradingDayUTC.toISOString()),
-            sdk.Query.orderDesc('$createdAt'),
-            sdk.Query.limit(1)
-          ]
-        })).rows;
+      if (isPreviewTime && currentDoc && !currentDoc.posted) {
+        const { rows: top10, publication } = readEarnings(currentDoc);
+        if (!publication.preview?.entryId && top10.length) {
+          const previewLines = top10.map(entry => {
+            const name = entry.name ? ` (${entry.name})` : '';
+            const timing = entry.time === 'time-pre-market' ? '🌅'
+              : entry.time === 'time-after-hours' ? '🌙'
+              : '';
+            return `[${entry.symbol}](https://finance.yahoo.com/quote/${entry.symbol})${name}${timing ? ' — ' + timing : ''}`;
+          });
 
-        if (existingDocs.length > 0) {
-          log(`Preview already handled for ${todayET}, skipping.`);
-        } else {
-          log(`Posting earnings preview for ${todayET}...`);
-          const top10 = await fetchEarnings(todayET, null, { log });
+          const formattedDate = nowUTC.toLocaleString('pl-PL', {
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            timeZone: 'Europe/Warsaw'
+          });
 
-          if (top10.length === 0) {
-            log(`No earnings data for preview on ${todayET}`);
-          } else {
-            await tablesDB.createRow({
-              databaseId: DATABASE_ID,
-              tableId: EARNINGS_COLLECTION,
-              rowId: todayET,
-              data: { earnings: JSON.stringify(top10), posted: false }
-            });
-            log(`Saved earnings record for ${todayET} with ${top10.length} entries`);
-
-            const previewLines = top10.map(entry => {
-              const name = entry.name ? ` (${entry.name})` : '';
-              const timing = entry.time === 'time-pre-market' ? '🌅'
-                : entry.time === 'time-after-hours' ? '🌙'
-                : '';
-              return `[${entry.symbol}](https://finance.yahoo.com/quote/${entry.symbol})${name}${timing ? ' — ' + timing : ''}`;
-            });
-
-            const formattedDate = nowUTC.toLocaleString('pl-PL', {
-              year: 'numeric', month: '2-digit', day: '2-digit',
-              timeZone: 'Europe/Warsaw'
-            });
-
-            const previewContent = `**Dzisiaj raportują - ${formattedDate}** (top 10 według kapitalizacji, > $10B, USA)
+          const previewContent = `**Dzisiaj raportują - ${formattedDate}** (top 10 według kapitalizacji, > $10B, USA)
 🌅  = przed otwarciem
 🌙 = po zamknięciu
 
@@ -873,167 +874,120 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
 
 #gielda #wykopindex #krachsmieciuchindex`;
 
-            const previewResponse = await fetch('https://wykop.pl/api/v3/entries', {
-              method: 'POST',
-              headers: {
-                'accept': 'application/json',
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${wykopToken}`
-              },
-              body: JSON.stringify({ data: { content: previewContent, adult: false } })
-            });
-
-            if (!previewResponse.ok) {
-              const errorText = await previewResponse.text();
-              log(`Failed to post preview: ${previewResponse.status} ${errorText}`);
-            } else {
-              log(`Preview posted for ${todayET}`);
-            }
-          }
+          await publishEarnings({
+            ...publicationOptions,
+            record: currentDoc,
+            rows: top10,
+            kind: 'preview',
+            heading: `Dzisiaj raportują - ${formattedDate}`,
+            getBody: () => ({ content: previewContent, adult: false }),
+            checkExisting: currentDoc.$id !== todayET && !Object.hasOwn(publication, 'preview'),
+          });
         }
       }
 
       // --- EVENING RESULTS (after 16:30 ET) ---
-      if (isAfterClose) {
-        const existingDocs = (await tablesDB.listRows({
-          databaseId: DATABASE_ID,
-          tableId: EARNINGS_COLLECTION,
-          queries: [
-            sdk.Query.greaterThanEqual('$createdAt', startOfTradingDayUTC.toISOString()),
-            sdk.Query.orderDesc('$createdAt'),
-            sdk.Query.limit(1)
-          ]
-        })).rows;
-
-        let currentDoc = existingDocs[0] || null;
-
-        if (!currentDoc) {
-          // No morning preview ran — fetch now
-          log(`No earnings record for ${todayET}, fetching from Nasdaq + Finnhub...`);
-          const top10 = await fetchEarnings(todayET, null, { log });
-
-          if (top10.length === 0) {
-            log(`No earnings data returned from Nasdaq + Finnhub for ${todayET}`);
+      if (isAfterClose && currentDoc && !currentDoc.posted) {
+        const { rows, publication } = readEarnings(currentDoc);
+        const formattedDate = todayET.split('-').reverse().join('.');
+        const heading = `Wyniki kwartalne - ${formattedDate}`;
+        if (publication.results?.requestId) {
+          await publishEarnings({ ...publicationOptions, record: currentDoc, rows, kind: 'results', heading });
+        } else {
+          const currentData = await fetchEarnings(todayET, rows, { log });
+          const reportedEps = currentData.filter(entry => Number.isFinite(entry.epsActual));
+          if (reportedEps.length < currentData.length && isWithinRetryWindow) {
+            const data = earningsData(currentData, publication);
+            if (data !== currentDoc.earnings) {
+              await saveEarnings(tablesDB, earningsLocation, currentDoc, { earnings: data });
+            }
+            log(`EPS available for ${reportedEps.length}/${currentData.length} companies. Checking again until 20:00 ET.`);
           } else {
-            currentDoc = await tablesDB.createRow({
-              databaseId: DATABASE_ID,
-              tableId: EARNINGS_COLLECTION,
-              rowId: todayET,
-              data: { earnings: JSON.stringify(top10), posted: false }
+            const marketChangePcts = await fetchMarketChangePcts(currentData.map(e => e.symbol));
+            const resultsWithReaction = currentData.map(entry => {
+              const selectedChangePcts = marketChangePcts.get(entry.symbol) ?? {
+                postMarketChangePct: null,
+                regularMarketChangePct: null,
+              };
+              const isPreMarket = entry.time === 'time-pre-market';
+
+              return {
+                ...entry,
+                changePct: isPreMarket
+                  ? selectedChangePcts.regularMarketChangePct
+                  : selectedChangePcts.postMarketChangePct,
+              };
             });
-            log(`Saved earnings record for ${todayET} with ${top10.length} entries`);
-          }
-        }
 
-        if (currentDoc) {
-          if (currentDoc.posted === true) {
-            log(`Earnings for ${todayET} already posted, skipping.`);
-          } else {
-            const currentData = await fetchEarnings(todayET, JSON.parse(currentDoc.earnings), { log });
-            const reportedEps = currentData.filter(entry => Number.isFinite(entry.epsActual));
-            if (reportedEps.length < currentData.length && isWithinRetryWindow) {
-              await tablesDB.updateRow({
-                databaseId: DATABASE_ID, tableId: EARNINGS_COLLECTION, rowId: currentDoc.$id,
-                data: { earnings: JSON.stringify(currentData) },
-              });
-              log(`EPS available for ${reportedEps.length}/${currentData.length} companies. Checking again until 20:00 ET.`);
-            } else {
-              const marketChangePcts = await fetchMarketChangePcts(currentData.map(e => e.symbol));
-              const resultsWithReaction = currentData.map(entry => {
-                const selectedChangePcts = marketChangePcts.get(entry.symbol) ?? {
-                  postMarketChangePct: null,
-                  regularMarketChangePct: null,
-                };
-                const isPreMarket = entry.time === 'time-pre-market';
+            const lines = resultsWithReaction.map(formatEarningsLine);
+            const gaapNote = reportedEps.length > 0 && reportedEps.every(entry => entry.epsSource === 'SEC EDGAR (GAAP)')
+              ? '_EPS na podstawie danych GAAP._\n\n'
+              : '';
 
-                return {
-                  ...entry,
-                  changePct: isPreMarket
-                    ? selectedChangePcts.regularMarketChangePct
-                    : selectedChangePcts.postMarketChangePct,
-                };
-              });
-
-              const lines = resultsWithReaction.map(formatEarningsLine);
-              const formattedDate = todayET.split('-').reverse().join('.');
-              const gaapNote = reportedEps.length > 0 && reportedEps.every(entry => entry.epsSource === 'SEC EDGAR (GAAP)')
-                ? '_EPS na podstawie danych GAAP._\n\n'
-                : '';
-
-              const postContent = `**Wyniki kwartalne - ${formattedDate}**
+            const postContent = `**${heading}**
 Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.appwrite.network/#earnings).
 
 ${gaapNote}${lines.join('\n\n')}
 
 #gielda #wykopindex #krachsmieciuchindex`;
 
-              log(`Posting earnings results for ${resultsWithReaction.length} companies...`);
+            log(`Posting earnings results for ${resultsWithReaction.length} companies...`);
 
-              // Create survey
-              let surveyId = null;
-              try {
-                const surveyResponse = await fetch('https://wykop.pl/api/v3/entries/survey', {
-                  method: 'POST',
-                  headers: {
-                    'accept': 'application/json',
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${wykopToken}`
-                  },
-                  body: JSON.stringify({
-                    data: {
-                      question: 'Czy igrzyska śmierci były dziś dla ciebie łaskawe?',
-                      answers: ['Tak, jest w pyte', 'Nie, isover', 'Moje śmieciuchy miały dzisiaj wolne']
-                    }
-                  })
-                });
-                if (surveyResponse.ok) {
-                  const surveyResult = await surveyResponse.json();
-                  surveyId = surveyResult.data.survey_id;
-                  log(`Created survey, ID: ${surveyId}`);
-                } else {
-                  const errorText = await surveyResponse.text();
-                  error(`Failed to create survey: ${surveyResponse.status} ${errorText}`);
+            await publishEarnings({
+              ...publicationOptions,
+              record: currentDoc,
+              rows: resultsWithReaction,
+              kind: 'results',
+              heading,
+              checkExisting: currentDoc.$id !== todayET && !Object.hasOwn(publication, 'results'),
+              getBody: async () => {
+                // Create survey
+                let surveyId = null;
+                try {
+                  const surveyResponse = await fetch('https://wykop.pl/api/v3/entries/survey', {
+                    method: 'POST',
+                    signal: AbortSignal.timeout(5000),
+                    headers: {
+                      'accept': 'application/json',
+                      'Content-Type': 'application/json',
+                      'Authorization': `Bearer ${wykopToken}`
+                    },
+                    body: JSON.stringify({
+                      data: {
+                        question: 'Czy igrzyska śmierci były dziś dla ciebie łaskawe?',
+                        answers: ['Tak, jest w pyte', 'Nie, isover', 'Moje śmieciuchy miały dzisiaj wolne']
+                      }
+                    })
+                  });
+                  if (surveyResponse.ok) {
+                    const surveyResult = await surveyResponse.json();
+                    surveyId = surveyResult.data.survey_id;
+                    log(`Created survey, ID: ${surveyId}`);
+                  } else {
+                    const errorText = await surveyResponse.text();
+                    error(`Failed to create survey: ${surveyResponse.status} ${errorText}`);
+                  }
+                } catch (surveyError) {
+                  error(`Error creating survey: ${surveyError.message}`);
                 }
-              } catch (surveyError) {
-                error(`Error creating survey: ${surveyError.message}`);
-              }
-
-              // Post earnings entry
-              const earningsPostBody = { content: postContent, adult: false };
-              if (surveyId) earningsPostBody.survey = surveyId;
-
-              const earningsPostResponse = await fetch('https://wykop.pl/api/v3/entries', {
-                method: 'POST',
-                headers: {
-                  'accept': 'application/json',
-                  'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${wykopToken}`
-                },
-                body: JSON.stringify({ data: earningsPostBody })
-              });
-
-              if (!earningsPostResponse.ok) {
-                const errorText = await earningsPostResponse.text();
-                throw new Error(`Failed to post earnings to Wykop: ${earningsPostResponse.status} ${errorText}`);
-              }
-
-              const earningsPostResult = await earningsPostResponse.json();
-              const earningsEntryId = earningsPostResult.data.id;
-              log(`Successfully posted earnings results, entry ID: ${earningsEntryId}`);
-
-              await tablesDB.updateRow({
-                databaseId: DATABASE_ID,
-                tableId: EARNINGS_COLLECTION,
-                rowId: currentDoc.$id,
-                data: {
-                  earnings: JSON.stringify(resultsWithReaction),
-                  posted: true
-                }
-              });
-              log(`Marked earnings record as posted.`);
-            }
+                const body = { content: postContent, adult: false };
+                if (surveyId) body.survey = surveyId;
+                return body;
+              },
+            });
           }
         }
+      }
+
+      // Backfill only after the normal work and off the Wykop publishing path.
+      const halfHourCheck = nowUTC.getUTCMinutes() % 30 < 5;
+      if (halfHourCheck && Date.now() < mentionGenerationDeadline + 15_000) {
+        const previousDate = new Date(Date.parse(todayET) - 24 * 60 * 60_000).toISOString().slice(0, 10);
+        await backfillPublishedEarnings({
+          tablesDB, location: earningsLocation, listRecent,
+          today: todayET, yesterday: isPreviewTime || nowUTC.getUTCHours() < 9 ? previousDate : null,
+          now: nowUTC.getTime(), log,
+        });
       }
     } catch (earningsError) {
       error(`Earnings calendar error: ${earningsError.message}`);

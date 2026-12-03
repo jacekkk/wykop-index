@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchEarnings, formatEarningsLine } from '../wykop-post/src/earnings.js';
+import { publishEarnings } from '../wykop-post/src/earnings-publishing.js';
 import { parseEarningsRelease } from '../wykop-post/src/sec-results.js';
 
 const date = '2026-11-24';
@@ -63,4 +64,21 @@ test('preview keeps the top tickers when estimates are unavailable', async () =>
     return new Response(null, { status: 503 });
   } });
   assert.deepEqual(rows.map(row => row.symbol), ['BIG']);
+});
+
+test('a publisher with a stale Appwrite snapshot cannot submit another Wykop entry', async () => {
+  const rows = [{ symbol: 'AA', date }];
+  const record = { $id: date, earnings: JSON.stringify(rows), posted: false };
+  const calls = [];
+  const tablesDB = {
+    async createTransaction() { return { $id: 'tx' }; },
+    async updateRow({ transactionId }) { assert.equal(transactionId, 'tx'); },
+    async getRow() { return { ...record, posted: true }; },
+    async updateTransaction({ rollback }) { calls.push(rollback); },
+  };
+  await assert.rejects(publishEarnings({
+    tablesDB, location: {}, record, rows, kind: 'results', heading: 'Test', getBody: () => ({}),
+    token: 'test', log() {}, fetchImpl: () => assert.fail('stale publication sent a request'),
+  }), /Earnings record changed/);
+  assert.deepEqual(calls, [true]);
 });

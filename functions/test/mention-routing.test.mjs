@@ -13,7 +13,7 @@ async function runMentions(t, {
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const file of ['main.js', 'ai-response.js', 'utils.js', 'earnings.js', 'sec-filings.js', 'sec-results.js']) {
+  for (const file of ['main.js', 'ai-response.js', 'utils.js', 'earnings.js', 'earnings-publishing.js', 'earnings-backfill.js', 'sec-filings.js', 'sec-results.js']) {
     await copyFile(new URL(`../wykop-post/src/${file}`, import.meta.url), join(dir, file));
   }
   await writeFile(join(dir, 'package.json'), '{"type":"module"}');
@@ -26,17 +26,41 @@ async function runMentions(t, {
       }
       export class TablesDB {
         async listRows({ tableId }) {
-          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
-          return { rows: tableId === 'earnings' && run?.doc ? [run.doc] : [] };
+          const { earningsRun: run, advanceClock } = globalThis[Symbol.for('wykop.mention-test')];
+          if (tableId === 'sentiment' && run?.elapsedBeforeEarnings) advanceClock(run.elapsedBeforeEarnings);
+          return { rows: tableId === 'earnings' ? [run?.doc, run?.previousDoc].filter(Boolean) : [] };
         }
         async createRow({ rowId, data }) {
           const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
           run.doc = { $id: rowId, ...data };
           return run.doc;
         }
-        async updateRow({ data }) {
-          Object.assign(globalThis[Symbol.for('wykop.mention-test')].earningsRun.doc, data);
+        async getRow({ rowId }) {
+          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
+          return [run.doc, run.previousDoc].find(row => row?.$id === rowId);
         }
+        async createTransaction() { return { $id: 'test-transaction' }; }
+        async updateRow({ rowId, data, transactionId }) {
+          assertTransaction(transactionId);
+          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
+          run.staged = { rowId, data };
+        }
+        async updateTransaction({ commit }) {
+          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
+          if (commit) {
+            const { rowId, data } = run.staged;
+            if (data.posted && run.failAck) {
+              run.failAck = false;
+              throw new Error('Appwrite acknowledgement unavailable');
+            }
+            Object.assign(await this.getRow({ rowId }), data);
+          }
+          delete run.staged;
+          return { status: commit ? 'committed' : 'rolled_back' };
+        }
+      }
+      function assertTransaction(transactionId) {
+        if (transactionId !== 'test-transaction') throw new Error('Missing mock transaction');
       }
       export const Query = { orderDesc() {}, limit() {}, greaterThanEqual() {} };
     `,
@@ -83,6 +107,7 @@ async function runMentions(t, {
   const stateKey = Symbol.for('wykop.mention-test');
   globalThis[stateKey] = {
     earningsRun,
+    advanceClock: milliseconds => t.mock.timers.setTime(Date.now() + milliseconds),
     generate(apiKey, request) {
       generations.push({ apiKey, ...request });
       const failure = failures[generations.length - 1];
@@ -112,12 +137,20 @@ async function runMentions(t, {
         ] } });
       }
       if (url === 'https://www.sec.gov/files/company_tickers.json') return Response.json({ 0: { ticker: 'OTHER', cik_str: 123 } });
-      if (url.startsWith('https://finnhub.io/')) return Response.json({ earningsCalendar: [] });
+      if (new URL(url).hostname === 'finnhub.io') {
+        return Response.json({ earningsCalendar: earningsRun.finnhub ?? [] });
+      }
       if (url === 'https://fc.yahoo.com' || url === 'https://query2.finance.yahoo.com/v1/test/getcrumb') {
         return new Response(null, { status: 503 });
       }
       if (url === 'https://wykop.pl/api/v3/entries/survey') return Response.json({ data: { survey_id: 'survey' } });
-      if (url === 'https://wykop.pl/api/v3/entries') return Response.json({ data: { id: 1234 } });
+      if (url === 'https://wykop.pl/api/v3/profile/users/KrachSmieciuchIndex/entries/added?page=1&limit=50') {
+        return Response.json({ data: earningsRun.profileEntries ?? [] });
+      }
+      if (url === 'https://wykop.pl/api/v3/entries') {
+        if (earningsRun.postStatus) return new Response(null, { status: earningsRun.postStatus });
+        return Response.json({ data: { id: 1234 } });
+      }
     }
     if (url === 'https://wykop.pl/api/v3/refresh-token') return Response.json({ data: { token: 'test-token' } });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : [notification] });
@@ -137,7 +170,7 @@ async function runMentions(t, {
     res: { empty: () => ({ status: 204 }), json: (body, status) => ({ body, status }) },
     log: message => logs.push(message), error: message => errors.push(message),
   });
-  if (result.status === 204) assert.deepEqual(errors, []);
+  if (result.status === 204 && !earningsRun?.expectError) assert.deepEqual(errors, []);
   assert.ok(requests.every(request => !request.url.startsWith('https://openrouter.ai/')));
   return { generations, requests, delays, logs, result, errors };
 }
@@ -240,4 +273,91 @@ test('the morning preview keeps the original wording and ticker layout', async t
   assert.match(content, /Wyniki pojawią się na tagu po zamknięciu sesji\./);
   assert.doesNotMatch(content, /20:00/);
   assert.deepEqual(JSON.parse(earningsRun.doc.earnings).map(row => row.symbol), ['DELL']);
+});
+
+test('a rejected morning post leaves the saved roster available for the next run', async t => {
+  const run = { now: '2026-11-24T09:05:00Z', postStatus: 429, expectError: true };
+  await runMentions(t, { idle: true, earningsRun: run });
+  const [entry] = JSON.parse(run.doc.earnings);
+  assert.equal(entry.symbol, 'DELL');
+  assert.equal(entry.publication.preview, null);
+});
+
+test('a saved morning roster retries publication and records the Wykop entry ID', async t => {
+  const doc = { $id: '2026-11-24', posted: false, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', publication: { preview: null } },
+  ]) };
+  const { requests } = await runMentions(t, { idle: true, earningsRun: { now: '2026-11-24T09:10:00Z', doc } });
+  assert.equal(requests.filter(r => r.url === 'https://wykop.pl/api/v3/entries').length, 1);
+  assert.equal(JSON.parse(doc.earnings)[0].publication.preview.entryId, '1234');
+  assert.ok(requests.every(r => new URL(r.url).hostname !== 'api.nasdaq.com'));
+});
+
+test('a failed evening acknowledgement leaves a durable publish claim', async t => {
+  const doc = { $id: '2026-11-24', posted: false, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', epsActual: 8.82 },
+  ]) };
+  const run = { now: '2026-11-25T01:05:00Z', doc, failAck: true, expectError: true };
+  const { requests } = await runMentions(t, { idle: true, earningsRun: run });
+  assert.equal(requests.filter(r => r.url === 'https://wykop.pl/api/v3/entries').length, 1);
+  assert.equal(doc.posted, false);
+  assert.ok(JSON.parse(doc.earnings)[0].publication.results.requestId);
+});
+
+test('the profile reconciles an unacknowledged results post without submitting again', async t => {
+  const doc = { $id: '2026-11-24', posted: false, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', publication: { results: { requestId: 'pending' } } },
+  ]) };
+  const profileEntries = [{ id: 1234, content: '**Wyniki kwartalne - 24.11.2026**\n...second line' }];
+  const { requests } = await runMentions(t, {
+    idle: true, earningsRun: { now: '2026-11-25T01:10:00Z', doc, profileEntries },
+  });
+  assert.equal(requests.filter(r => r.method === 'POST' && new URL(r.url).pathname.startsWith('/api/v3/entries')).length, 0);
+  assert.equal(doc.posted, true);
+  assert.equal(JSON.parse(doc.earnings)[0].publication.results.entryId, '1234');
+});
+
+test('an ambiguous results post stays pending when the profile has no matching entry', async t => {
+  const doc = { $id: '2026-11-24', posted: false, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', publication: { results: { requestId: 'pending' } } },
+  ]) };
+  const { requests } = await runMentions(t, { idle: true, earningsRun: { now: '2026-11-25T01:15:00Z', doc } });
+  assert.equal(requests.filter(r => r.method === 'POST' && new URL(r.url).pathname.startsWith('/api/v3/entries')).length, 0);
+  assert.equal(doc.posted, false);
+  assert.equal(JSON.parse(doc.earnings)[0].publication.results.requestId, 'pending');
+});
+
+test('the next morning backfills missing results in Appwrite with no Wykop post', async t => {
+  const doc = { $id: '2026-11-25', posted: false, earnings: JSON.stringify([
+    { symbol: 'MSFT', date: '2026-11-25', publication: { preview: { entryId: '5678' } } },
+  ]) };
+  const previousDoc = { $id: '2026-11-24', posted: true, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', epsActual: 8.82, changePct: 2,
+      publication: { results: { entryId: '1234' } } },
+    { symbol: 'ADSK', date: '2026-11-24', epsActual: 2.68, revenueActual: 2_160_000_000 },
+  ]) };
+  const finnhub = [{ symbol: 'DELL', date: '2026-11-24', epsActual: 9.45, revenueActual: 54_937_000_000 }];
+  const { requests } = await runMentions(t, {
+    idle: true, earningsRun: { now: '2026-11-25T09:00:00Z', doc, previousDoc, finnhub },
+  });
+  assert.equal(requests.filter(r => r.method === 'POST' && new URL(r.url).pathname.startsWith('/api/v3/entries')).length, 0);
+  const [entry, complete] = JSON.parse(previousDoc.earnings);
+  assert.equal(entry.epsActual, 8.82);
+  assert.equal(entry.revenueActual, 54_937_000_000);
+  assert.equal(entry.changePct, 2);
+  assert.equal(entry.publication.results.entryId, '1234');
+  assert.ok(entry.publication.lastBackfillAt);
+  assert.equal(complete.epsActual, 2.68);
+  assert.equal(requests.filter(r => new URL(r.url).hostname === 'finnhub.io').length, 1);
+});
+
+test('backfill defers when the five-minute function has little time left', async t => {
+  const previousDoc = { $id: '2026-11-24', posted: true, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24' },
+  ]) };
+  const { requests } = await runMentions(t, {
+    idle: true, earningsRun: { now: '2026-11-25T08:00:00Z', previousDoc, elapsedBeforeEarnings: 256_000 },
+  });
+  assert.ok(requests.every(r => new URL(r.url).hostname === 'wykop.pl'));
+  assert.equal(JSON.parse(previousDoc.earnings)[0].epsActual, undefined);
 });

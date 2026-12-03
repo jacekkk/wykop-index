@@ -83,27 +83,41 @@ function releaseUrl(index, directory) {
 }
 
 // U.S. domestic earnings announcements: Item 2.02 of Form 8-K with an HTML release in Exhibit 99.1.
-export async function findEarningsRelease(symbol, date, { fetchImpl = fetch, signal, userAgent } = {}) {
+export async function findEarningsRelease(symbol, date, {
+  fetchImpl = fetch, signal, userAgent, throughDate = date, previousReleaseUrl, log = () => {},
+} = {}) {
   if (!userAgent || !/(?:\S+@\S+\.\S+|https:\/\/[^\s)]+)/.test(userAgent) || /[\r\n]/.test(userAgent)) {
     throw new Error('EDGAR requires an identifying User-Agent with a contact address');
   }
   const options = { fetchImpl, signal, userAgent };
   const issuers = await issuerCiks(options);
   const cik = issuers.get(symbol.toUpperCase().replace(/\./g, '-'));
-  if (!cik) return null;
+  if (!cik) {
+    log(`EDGAR ${date} ${symbol}: ticker not in SEC issuer directory.`);
+    return null;
+  }
   const history = await readSec(`https://data.sec.gov/submissions/CIK${cik}.json`, options, 'json');
   const filings = history.filings?.recent;
   if (!Array.isArray(filings?.form)) throw new Error('Invalid EDGAR filing history');
+  let foundFiling = false;
   for (const [i, form] of filings.form.entries()) {
     if (!['8-K', '8-K/A'].includes(form) || !filings.items?.[i]?.split(/\s*,\s*/).includes('2.02')) continue;
     const accepted = Date.parse(filings.acceptanceDateTime?.[i]);
-    if (!Number.isFinite(accepted) || easternDate.format(accepted) !== date) continue;
+    if (!Number.isFinite(accepted)) continue;
+    const acceptedDate = easternDate.format(accepted);
+    if (acceptedDate < date || acceptedDate > throughDate) continue;
     const accession = filings.accessionNumber?.[i];
     if (!/^\d{10}-\d{2}-\d{6}$/.test(accession)) continue;
+    foundFiling = true;
     const directory = `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accession.replaceAll('-', '')}/`;
     const index = await readSec(`${directory}${accession}-index.htm`, options, 'html');
     const url = releaseUrl(index, directory);
+    if (url && url === previousReleaseUrl) {
+      log(`EDGAR ${date} ${symbol}: no newer release to parse.`);
+      return null;
+    }
     if (url) return { url, html: await readSec(url, options, 'html') };
   }
+  log(`EDGAR ${date} ${symbol}: ${foundFiling ? 'filing lacks a supported HTML exhibit' : 'no earnings filing yet'}.`);
   return null;
 }

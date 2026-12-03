@@ -16,3 +16,19 @@ EDGAR needs no key. The default User-Agent identifies the repository. Set
 A company can announce results before filing, use another form or publish an
 unsupported layout. The stored results retain the exhibit URL even when its
 figures cannot be extracted.
+
+The saved roster records the Wykop entry ID for both the preview and results.
+Definite rejections can retry on the next scheduled check. For an unconfirmed
+request, the next run checks the bot's Wykop profile for the dated post and
+records its ID. A request that stays unconfirmed requires operator review before
+it can be resent. Publication records use Appwrite transactions with the existing
+read and write scopes.
+
+Once the evening results are posted, a check at most every 30 minutes fills
+missing EPS or revenue in Appwrite through the next morning preview window.
+It uses the original trading date and can read SEC releases filed the next New
+York day. It preserves previously stored figures and price reactions. This
+updates the website data only. A backfill adds at most eight seconds of
+waiting and only starts when at least 45 seconds remain in the execution.
+Logs identify the ticker and distinguish missing filings, unsupported exhibits,
+figures that could not be verified, and provider errors.

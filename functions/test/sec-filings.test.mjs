@@ -45,7 +45,9 @@ test('skips exhibit links outside the filing directory', async () => {
   const { options, urls } = secMock({
     form: ['8-K'], items: ['2.02'], acceptanceDateTime: ['2026-11-24T21:09:13Z'], accessionNumber: [acc],
   }, '<tr><td>2</td><td>EX-99.1</td><td><a href="https://example.org/data.htm">data</a></td><td>EX-99.1</td></tr>');
-  assert.equal(await findEarningsRelease('DELL', date, options), null);
+  const logs = [];
+  assert.equal(await findEarningsRelease('DELL', date, { ...options, log: message => logs.push(message) }), null);
+  assert.match(logs[0], /filing lacks a supported HTML exhibit/);
   assert.equal(urls.length, 3);
 });
 
@@ -54,4 +56,15 @@ test('reports access errors separately from absence of a release', async () => {
   await assert.rejects(findEarningsRelease('DELL', date, {
     fetchImpl: async () => new Response(null, { status: 503 }), userAgent,
   }), /HTTP 503/);
+});
+
+test('backfill can read a release accepted the next New York day', async () => {
+  const { options } = secMock({
+    form: ['8-K'], items: ['2.02'],
+    acceptanceDateTime: ['2026-11-25T12:30:00Z'], accessionNumber: [acc],
+  }, `<tr><td>2</td><td>Release</td><td><a href="${exhibit}">Exhibit</a></td><td>EX-99.1</td></tr>`);
+  const logs = [];
+  assert.equal(await findEarningsRelease('DELL', date, { ...options, log: message => logs.push(message) }), null);
+  assert.match(logs[0], /no earnings filing yet/);
+  assert.equal((await findEarningsRelease('DELL', date, { ...options, throughDate: '2026-11-25' })).url, exhibit);
 });

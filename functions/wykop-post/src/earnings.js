@@ -33,29 +33,40 @@ async function fetchPreview(date, fetchImpl) {
   return previewCandidates((await res.json()).data?.rows ?? [], date);
 }
 
+export function needsEarnings(entry) {
+  return !Number.isFinite(entry.epsActual) || !Number.isFinite(entry.revenueActual);
+}
+
 async function applyFiling(entry, date, options) {
-  if (entry.releaseUrl) return entry;
-  const release = await options.findRelease(entry.symbol, date, options);
+  if (entry.releaseUrl && !needsEarnings(entry)) return entry;
+  const release = await options.findRelease(entry.symbol, date, { ...options, previousReleaseUrl: entry.releaseUrl });
   if (!release) return entry;
 
   const { epsActual, revenueActual } = parseEarningsRelease(release.html, date);
   const result = { ...entry, releaseUrl: release.url };
-  if (Number.isFinite(epsActual)) {
+  if (!Number.isFinite(epsActual) || !Number.isFinite(revenueActual)) {
+    options.log(`EDGAR ${date} ${entry.symbol}: release missing verifiable ${[
+      !Number.isFinite(epsActual) && 'EPS', !Number.isFinite(revenueActual) && 'revenue',
+    ].filter(Boolean).join(' and ')}.`);
+  }
+  if (Number.isFinite(epsActual) && (!options.missingOnly || entry.epsActual == null)) {
     Object.assign(result, {
       epsActual, epsSource: 'SEC EDGAR (GAAP)', epsEstimated: null, surprise: null,
     });
   }
-  if (Number.isFinite(revenueActual)) {
+  if (Number.isFinite(revenueActual) && (!options.missingOnly || entry.revenueActual == null)) {
     Object.assign(result, { revenueActual, revenueSource: 'SEC EDGAR' });
   }
   return result;
 }
 
-async function fillFromFinnhub(entry, date, fetchImpl) {
-  if (Number.isFinite(entry.epsActual) && Number.isFinite(entry.revenueActual)) return entry;
+async function fillFromFinnhub(entry, date, { fetchImpl, signal }) {
+  if (!needsEarnings(entry)) return entry;
+  signal?.throwIfAborted();
   const url = new URL('https://finnhub.io/api/v1/calendar/earnings');
   url.search = new URLSearchParams({ from: date, to: date, symbol: entry.symbol, token: process.env.FINNHUB_API_KEY });
-  const res = await fetchImpl(url.toString(), { signal: AbortSignal.timeout(10000) });
+  const timeout = AbortSignal.timeout(10000);
+  const res = await fetchImpl(url.toString(), { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const fh = (await res.json()).earningsCalendar?.find(row => row.symbol === entry.symbol && row.date === date);
   if (!fh) return entry;
@@ -78,25 +89,33 @@ async function fillFromFinnhub(entry, date, fetchImpl) {
 
 export async function fetchEarnings(date, roster, {
   fetchImpl = fetch, log = console.log, findRelease = findEarningsRelease,
+  signal, throughDate = date, missingOnly = false, secTimeoutMs = 30_000,
 } = {}) {
   const companies = roster ?? await fetchPreview(date, fetchImpl);
+  const secTimeout = AbortSignal.timeout(secTimeoutMs);
   const options = {
-    fetchImpl, findRelease, signal: AbortSignal.timeout(30000),
+    fetchImpl, findRelease, throughDate, missingOnly, log,
+    signal: signal ? AbortSignal.any([signal, secTimeout]) : secTimeout,
     userAgent: process.env.SEC_USER_AGENT?.trim() || 'WykopIndex/1.0 (+https://github.com/jacekkk/wykop-index/issues)',
   };
   return Promise.all(companies.map(async company => {
+    if (missingOnly && !needsEarnings(company)) return company;
     let entry = company;
     if (roster) {
       try {
         entry = await applyFiling(company, date, options);
       } catch (err) {
-        log(`EDGAR lookup for ${company.symbol} failed: ${err.message}`);
+        log(`EDGAR ${date} ${company.symbol}: lookup failed (${options.signal.aborted ? 'time budget expired' : err.message}).`);
       }
     }
     try {
-      return await fillFromFinnhub(entry, date, fetchImpl);
+      const refreshed = await fillFromFinnhub(entry, date, { fetchImpl, signal });
+      if (roster && needsEarnings(refreshed)) {
+        log(`Finnhub ${date} ${company.symbol}: results still incomplete.`);
+      }
+      return refreshed;
     } catch {
-      log(`Finnhub lookup unavailable for ${company.symbol}.`);
+      log(`Finnhub ${date} ${company.symbol}: lookup failed${signal?.aborted ? ' (time budget expired)' : ''}.`);
       return entry;
     }
   }));
