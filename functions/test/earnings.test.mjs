@@ -1,48 +1,64 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchEarnings, formatEarningsLine } from '../wykop-post/src/earnings.js';
+import { parseEarningsRelease } from '../wykop-post/src/sec-results.js';
 
 const date = '2026-11-24';
+const url = 'https://www.sec.gov/Archives/edgar/data/123/release.htm';
+const html = `<h2>Consolidated Statements of Operations</h2><p>(in thousands, except per share data)</p>
+<table><tr><td></td><td colspan="2">Three Months Ended October 31,</td><td>Nine Months Ended</td></tr>
+<tr><td></td><td>2025</td><td>2026</td><td>2026</td></tr>
+<tr><td>Total revenue</td><td>10</td><td>15</td><td>45</td></tr>
+<tr><td>Net earnings per share&#58;</td></tr><tr><td>Diluted</td><td>$5</td><td>($1.25)</td><td>$8</td></tr>
+<tr><td>Weighted average shares:</td></tr><tr><td>Diluted</td><td>50</td><td>55</td><td>56</td></tr></table>`;
 
-test('evening refresh preserves the preview when the calendar changes or only partial results arrive', async () => {
-  const roster = [
-    { symbol: 'DELL', date, epsEstimated: 2.5, time: 'time-after-hours' },
-    { symbol: 'ADI', date, epsActual: 4.06, epsEstimated: 3.92 },
-    { symbol: 'WDAY', date, revenueActual: 500 },
-    { symbol: 'NTNX', date },
-  ];
-  const result = await fetchEarnings(date, roster, { fetchImpl: async url => {
-    if (url.startsWith('https://api.nasdaq.com/')) return Response.json({ data: { rows: [
-      { symbol: 'DELL', eps: '($1.00)', epsForecast: '($2.00)' },
-      { symbol: 'OTHER', eps: '$8.00' },
-    ] } });
-    const symbol = new URL(url).searchParams.get('symbol');
-    assert.ok(['DELL', 'WDAY', 'NTNX'].includes(symbol));
-    if (symbol === 'NTNX') return Response.json({ earningsCalendar: [
-      { symbol, date: '2026-08-24', epsActual: 123 },
-      { symbol, date, epsActual: 0, epsEstimate: 0 },
-    ] });
-    return new Response(null, { status: 503 });
-  } });
-  assert.deepEqual(result.map(e => e.symbol), roster.map(e => e.symbol));
-  assert.deepEqual(result[1], roster[1]);
-  assert.equal(result[0].epsActual, -1);
-  assert.equal(result[0].epsEstimated, -2);
-  assert.equal(result[0].surprise, 50);
-  assert.match(formatEarningsLine(result[0]), /Nasdaq/);
-  assert.match(formatEarningsLine(result[2]), /Oczekujemy na dane EPS\.[\s\S]*Rev\./);
-  assert.equal(result[3].epsActual, 0);
-  assert.equal(result[3].surprise, null);
+test('issuer actuals supersede calendar data and use the most recent quarter and correct scale', async () => {
+  const roster = [{ symbol: 'AA', epsActual: 2, epsEstimated: 1, surprise: 100 }];
+  const [entry] = await fetchEarnings(date, roster, {
+    findRelease: async () => ({ url, html }), fetchImpl: async () => assert.fail('unexpected provider call'),
+  });
+  assert.equal(entry.epsActual, -1.25);
+  assert.equal(entry.revenueActual, 15000);
+  assert.equal(entry.surprise, null);
+  assert.equal(entry.epsEstimated, null);
+  assert.match(formatEarningsLine(entry), /GAAP/);
+  assert.ok(formatEarningsLine(entry).includes(url));
 });
 
-test('fetched actuals survive a calendar outage and unavailable tickers stay visible', async () => {
-  const rows = await fetchEarnings(date, [{ symbol: 'FIRST', date }, { symbol: 'LATE', date }], {
+test('rejects outdated, annual-only or adjusted statements', () => {
+  const empty = { epsActual: null, revenueActual: null };
+  assert.deepEqual(parseEarningsRelease(html, '2027-11-24'), empty);
+  assert.deepEqual(parseEarningsRelease(html.replace('Three Months', 'Nine Months'), date), empty);
+  assert.deepEqual(parseEarningsRelease(html.replace('in thousands', 'non-GAAP, in thousands'), date), empty);
+});
+
+test('preserves preview order, links unparsed filings, and uses dated Finnhub actuals including zero', async () => {
+  const roster = ['FIRST', 'LATE', 'UNKNOWN'].map(symbol => ({ symbol, date }));
+  const rows = await fetchEarnings(date, roster, {
     log() {},
+    findRelease: async symbol => symbol === 'FIRST' ? { url, html: '<p>See the attachment</p>' } : null,
     fetchImpl: async url => {
-      if (url.includes('nasdaq.com')) return new Response(null, { status: 503 });
-      return Response.json({ earningsCalendar: [{ symbol: 'FIRST', date, epsActual: 1.5 }] });
+      assert.equal(new URL(url).hostname, 'finnhub.io');
+      return Response.json({ earningsCalendar: [
+        { symbol: 'LATE', date: '2026-08-24', epsActual: 123 },
+        { symbol: 'LATE', date, epsActual: 0, epsEstimate: 0 },
+      ] });
     },
   });
-  assert.match(formatEarningsLine(rows[0]), /1\.50.*Finnhub/);
-  assert.match(formatEarningsLine(rows[1]), /LATE[\s\S]*Oczekujemy/);
+  assert.deepEqual(rows.map(row => row.symbol), roster.map(row => row.symbol));
+  assert.equal(rows[0].releaseUrl, url);
+  assert.match(formatEarningsLine(rows[0]), /Oczekujemy/);
+  assert.match(formatEarningsLine(rows[1]), /0\.00.*Finnhub/);
+  assert.equal(rows[1].surprise, null);
+  assert.match(formatEarningsLine(rows[2]), /UNKNOWN[\s\S]*Oczekujemy/);
+});
+
+test('preview keeps the top tickers when estimates are unavailable', async () => {
+  const rows = await fetchEarnings(date, null, { log() {}, fetchImpl: async url => {
+    if (new URL(url).hostname === 'api.nasdaq.com') return Response.json({ data: { rows: [
+      { symbol: 'SMALL', marketCap: 1234 }, { symbol: 'BIG', marketCap: '$11,000,000,000' },
+    ] } });
+    return new Response(null, { status: 503 });
+  } });
+  assert.deepEqual(rows.map(row => row.symbol), ['BIG']);
 });

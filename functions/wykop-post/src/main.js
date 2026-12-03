@@ -960,10 +960,7 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
           if (currentDoc.posted === true) {
             log(`Earnings for ${todayET} already posted, skipping.`);
           } else {
-            let currentData = JSON.parse(currentDoc.earnings);
-            if (existingDocs.length && currentData.some(entry => !Number.isFinite(entry.epsActual))) {
-              currentData = await fetchEarnings(todayET, currentData, { log });
-            }
+            const currentData = await fetchEarnings(todayET, JSON.parse(currentDoc.earnings), { log });
             const reported = currentData.filter(entry => Number.isFinite(entry.epsActual)).length;
             if (reported < currentData.length && isWithinRetryWindow) {
               await tablesDB.updateRow({

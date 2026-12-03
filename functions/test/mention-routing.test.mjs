@@ -10,7 +10,7 @@ import test from 'node:test';
 async function runMentions(t, { comments = [], failures = [], idle = false, noBackupKey = false, earningsRun } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const file of ['main.js', 'ai-response.js', 'utils.js', 'earnings.js']) {
+  for (const file of ['main.js', 'ai-response.js', 'utils.js', 'earnings.js', 'sec-filings.js', 'sec-results.js']) {
     await copyFile(new URL(`../wykop-post/src/${file}`, import.meta.url), join(dir, file));
   }
   await writeFile(join(dir, 'package.json'), '{"type":"module"}');
@@ -94,7 +94,7 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
     if (earningsRun) {
-      if (url.startsWith('https://api.nasdaq.com/')) return Response.json({ data: { rows: [] } });
+      if (url === 'https://www.sec.gov/files/company_tickers.json') return Response.json({ 0: { ticker: 'OTHER', cik_str: 123 } });
       if (url.startsWith('https://finnhub.io/')) return Response.json({ earningsCalendar: [] });
       if (url.startsWith('https://fc.yahoo.com') || url.includes('/test/getcrumb')) return new Response(null, { status: 503 });
       if (url === 'https://wykop.pl/api/v3/entries/survey') return Response.json({ data: { survey_id: 'survey' } });

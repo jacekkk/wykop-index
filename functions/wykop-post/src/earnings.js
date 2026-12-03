@@ -1,3 +1,5 @@
+import { findEarningsRelease } from './sec-filings.js';
+import { parseEarningsRelease } from './sec-results.js';
 import { formatEps, formatRevenue } from './utils.js';
 
 function amount(value) {
@@ -19,52 +21,85 @@ function previewCandidates(rows, date) {
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
-    }).slice(0, 25);
+    }).slice(0, 10);
 }
 
-export async function fetchEarnings(date, roster, { fetchImpl = fetch, log = console.log } = {}) {
-  let rows = [];
-  try {
-    const res = await fetchImpl(`https://api.nasdaq.com/api/calendar/earnings?date=${date}`, {
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    rows = (await res.json()).data?.rows ?? [];
-  } catch (err) {
-    if (!roster) throw err;
-    log('Nasdaq calendar unavailable, checking saved tickers with Finnhub.');
-  }
-  const bySymbol = new Map(rows.map(row => [row.symbol, row]));
-  const entries = await Promise.all((roster ?? previewCandidates(rows, date)).map(async entry => {
-    if (Number.isFinite(entry.epsActual)) return entry;
-    const nasdaq = bySymbol.get(entry.symbol);
-    let fh;
-    try {
-      const url = new URL('https://finnhub.io/api/v1/calendar/earnings');
-      url.search = new URLSearchParams({ from: date, to: date, symbol: entry.symbol, token: process.env.FINNHUB_API_KEY });
-      const res = await fetchImpl(url.toString(), { signal: AbortSignal.timeout(10000) });
-      if (res.ok) {
-        fh = (await res.json()).earningsCalendar?.find(row => row.symbol === entry.symbol && row.date === date);
-      }
-    } catch {
-      log(`Finnhub lookup unavailable for ${entry.symbol}.`);
-    }
+async function fetchPreview(date, fetchImpl) {
+  const res = await fetchImpl(`https://api.nasdaq.com/api/calendar/earnings?date=${date}`, {
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`Nasdaq calendar returned HTTP ${res.status}`);
+  return previewCandidates((await res.json()).data?.rows ?? [], date);
+}
 
-    const finnhubActual = amount(fh?.epsActual);
-    const epsActual = finnhubActual ?? amount(nasdaq?.eps);
-    const usesNasdaq = finnhubActual == null && epsActual != null;
-    // Compare actual and consensus from the same provider. Legacy estimates came from Finnhub.
-    const epsEstimated = usesNasdaq ? amount(nasdaq.epsForecast)
-      : amount(fh?.epsEstimate) ?? entry.epsEstimated ?? null;
-    const surprise = epsActual != null && epsEstimated != null && epsEstimated !== 0
-      ? (epsActual - epsEstimated) / Math.abs(epsEstimated) * 100 : null;
-    return { ...entry, epsActual, epsEstimated, surprise,
-      epsSource: epsActual == null ? null : usesNasdaq ? 'Nasdaq' : 'Finnhub',
-      revenueActual: amount(fh?.revenueActual) ?? entry.revenueActual ?? null };
+async function applyFiling(entry, date, options) {
+  if (entry.releaseUrl) return entry;
+  const release = await options.findRelease(entry.symbol, date, options);
+  if (!release) return entry;
+
+  const { epsActual, revenueActual } = parseEarningsRelease(release.html, date);
+  const result = { ...entry, releaseUrl: release.url };
+  if (Number.isFinite(epsActual)) {
+    Object.assign(result, {
+      epsActual, epsSource: 'SEC EDGAR (GAAP)', epsEstimated: null, surprise: null,
+    });
+  }
+  if (Number.isFinite(revenueActual)) {
+    Object.assign(result, { revenueActual, revenueSource: 'SEC EDGAR' });
+  }
+  return result;
+}
+
+async function fillFromFinnhub(entry, date, fetchImpl) {
+  if (Number.isFinite(entry.epsActual) && Number.isFinite(entry.revenueActual)) return entry;
+  const url = new URL('https://finnhub.io/api/v1/calendar/earnings');
+  url.search = new URLSearchParams({ from: date, to: date, symbol: entry.symbol, token: process.env.FINNHUB_API_KEY });
+  const res = await fetchImpl(url.toString(), { signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const fh = (await res.json()).earningsCalendar?.find(row => row.symbol === entry.symbol && row.date === date);
+  if (!fh) return entry;
+  const result = { ...entry };
+  if (entry.epsActual == null) {
+    result.epsActual = amount(fh.epsActual);
+    result.epsEstimated = amount(fh.epsEstimate) ?? entry.epsEstimated ?? null;
+    if (result.epsActual != null) {
+      result.epsSource = 'Finnhub';
+      result.surprise = result.epsEstimated != null && result.epsEstimated !== 0
+        ? (result.epsActual - result.epsEstimated) / Math.abs(result.epsEstimated) * 100 : null;
+    }
+  }
+  if (entry.revenueActual == null && amount(fh.revenueActual) != null) {
+    result.revenueActual = amount(fh.revenueActual);
+    result.revenueSource = 'Finnhub';
+  }
+  return result;
+}
+
+export async function fetchEarnings(date, roster, {
+  fetchImpl = fetch, log = console.log, findRelease = findEarningsRelease,
+} = {}) {
+  const companies = roster ?? await fetchPreview(date, fetchImpl);
+  const options = {
+    fetchImpl, findRelease, signal: AbortSignal.timeout(30000),
+    userAgent: process.env.SEC_USER_AGENT?.trim() || 'WykopIndex/1.0 (+https://github.com/jacekkk/wykop-index/issues)',
+  };
+  return Promise.all(companies.map(async company => {
+    let entry = company;
+    if (roster) {
+      try {
+        entry = await applyFiling(company, date, options);
+      } catch (err) {
+        log(`EDGAR lookup for ${company.symbol} failed: ${err.message}`);
+      }
+    }
+    try {
+      return await fillFromFinnhub(entry, date, fetchImpl);
+    } catch {
+      log(`Finnhub lookup unavailable for ${company.symbol}.`);
+      return entry;
+    }
   }));
-  // Keep the morning selection policy. Evening runs use the saved list in preview order.
-  return roster ? entries : entries.filter(entry => entry.epsEstimated != null).slice(0, 10);
 }
 
 export function formatEarningsLine(entry) {
@@ -79,10 +114,11 @@ export function formatEarningsLine(entry) {
     lines.push('Oczekujemy na dane EPS.');
   }
   const revenue = formatRevenue(entry.revenueActual);
-  if (revenue != null) lines.push(`Rev. **${revenue}**`);
+  if (revenue != null) lines.push(`Rev. **${revenue}** · ${entry.revenueSource || 'Finnhub'}`);
   if (Number.isFinite(entry.changePct) && (entry.epsActual != null || revenue != null)) {
     lines.push(`Reakcja: **${signedPct(entry.changePct)}**`);
   }
+  if (entry.releaseUrl) lines.push(`[Raport spółki w EDGAR](${entry.releaseUrl})`);
   return lines.join('\n');
 }
 
