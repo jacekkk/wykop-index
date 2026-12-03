@@ -1,87 +1,77 @@
-import deploymentModel from './deployment-model.js';
+const videoPreferredModels = ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+const flashFallback = 'gemini-3.6-flash';
+const sentimentModels = [...videoPreferredModels, flashFallback];
 
-export const DEFAULT_OPENROUTER_MODEL = 'baidu/ernie-5.5-flash-preview:free';
-export const OPENROUTER_TIMEOUT_MS = 45_000;
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
-
-class ProviderError extends Error {}
-
-export function resolveOpenRouterModel(env = process.env) {
-  const model = (deploymentModel ?? env.OPENROUTER_MODEL)?.trim() || DEFAULT_OPENROUTER_MODEL;
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*:free$/.test(model)) {
-    throw new Error('OPENROUTER_MODEL must name a free model ending in :free.');
-  }
-  return model;
+function geminiKeys(env) {
+  return new Set([env.GEMINI_API_KEY?.trim(), env.GEMINI_BACKUP_API_KEY?.trim()].filter(Boolean));
 }
 
-export async function generateJson({
-  prompt,
-  systemInstruction,
-  responseSchema,
-  parseResponse,
-  generateGemini,
-  env = process.env,
-  fetchImpl = fetch,
-  log = () => {},
-}) {
-  const key = env.OPENROUTER_API_KEY?.trim();
-  if (!key) {
-    log('No OpenRouter key is configured; using Gemini for sentiment analysis.');
-    return generateGemini();
-  }
+function failureReason(error) {
+  return Number.isInteger(error?.status) ? `HTTP ${error.status}` : 'request or response validation failed';
+}
 
-  const model = resolveOpenRouterModel(env);
+function credentialRejected(error) {
+  return error?.status === 401 || error?.status === 403 ||
+    (error?.status === 400 && /API_KEY_(?:INVALID|EXPIRED)|API key (?:not valid|expired)/i.test(error.message));
+}
 
-  try {
-    log(`Using OpenRouter sentiment model ${model}.`);
-    const response = await fetchImpl(OPENROUTER_URL, {
-      method: 'POST',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(OPENROUTER_TIMEOUT_MS),
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemInstruction },
-          { role: 'user', content: prompt },
-        ],
-        stream: false,
-        max_tokens: 8192,
-        provider: {
-          require_parameters: true,
-          max_price: { prompt: 0, completion: 0, request: 0 },
-        },
-        response_format: {
-          type: 'json_schema',
-          json_schema: { name: 'wykop_response', strict: true, schema: responseSchema },
-        },
-      }),
-    });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new ProviderError(`HTTP ${response.status}`);
-    }
-    const result = await response.json();
-    const choice = result?.choices?.[0];
-    if (result?.error || choice?.error || choice?.message?.refusal ||
-        choice?.finish_reason !== 'stop' || typeof choice?.message?.content !== 'string' ||
-        !choice.message.content.trim()) {
-      throw new ProviderError('missing, refused, or incomplete output');
-    }
-    return parseResponse(choice.message.content);
-  } catch (err) {
-    // Do not log upstream bodies, prompts, credentials, or arbitrary exception
-    // messages. The caller runs and validates the complete Gemini retry sequence;
-    // neither provider is restarted if that fallback also fails.
-    const reason = err instanceof ProviderError ? err.message : 'request or output validation failed';
-    log(`OpenRouter sentiment failed (${reason}); using Gemini fallback.`);
-    try {
-      return await generateGemini();
-    } catch (geminiError) {
-      throw new AggregateError([err, geminiError], `OpenRouter and Gemini sentiment generation failed (${reason}).`);
+export async function generateSentiment({ generate, env = process.env, log }) {
+  const primary = env.GEMINI_API_KEY?.trim();
+  const keys = geminiKeys(env);
+  if (!keys.size) throw new Error('Gemini sentiment requires an API key.');
+
+  const modelsWith503 = new Set();
+  let lastFailure;
+  for (const model of sentimentModels) {
+    for (const key of keys) {
+      const role = key === primary ? 'primary' : 'backup';
+      log(`Using Gemini sentiment model ${model} with the ${role} key.`);
+      try {
+        const sentiment = await generate(model, key);
+        return { sentiment, modelsWith503 };
+      } catch (error) {
+        // The SDK message can contain request details. Only expose the model and HTTP status.
+        if (error?.status === 503) modelsWith503.add(model);
+        lastFailure = `${model} (${failureReason(error)})`;
+        log(`Gemini sentiment attempt failed: ${lastFailure}.`);
+        if (credentialRejected(error)) {
+          keys.delete(key);
+          if (!keys.size) throw new Error(`Gemini sentiment credential rejected by ${lastFailure}.`);
+          continue;
+        }
+        if (error?.status !== 429) break;
+      }
     }
   }
+  throw new Error(`Gemini sentiment models exhausted. Last attempt: ${lastFailure}.`);
+}
+
+export async function generateTomekAnalysis({ generate, modelsWith503, env = process.env, log }) {
+  const primary = env.GEMINI_API_KEY?.trim();
+  const keys = geminiKeys(env);
+  if (!keys.size) throw new Error('Tomek video analysis requires a Gemini API key.');
+
+  const models = videoPreferredModels.filter(model => !modelsWith503.has(model));
+  if (models.length < videoPreferredModels.length) models.push(flashFallback);
+
+  let attempts = 0;
+  let lastFailure;
+  for (const model of models) {
+    for (const key of keys) {
+      attempts++;
+      const role = key === primary ? 'primary' : 'backup';
+      log(`Using Tomek video model ${model} with the ${role} key.`);
+      try {
+        return await generate(model, key);
+      } catch (error) {
+        lastFailure = `${model} (${failureReason(error)})`;
+        log(`Tomek video model attempt failed: ${lastFailure}.`);
+        if (credentialRejected(error)) keys.delete(key);
+        if (attempts >= 4 || !keys.size) {
+          throw new Error(`Tomek video analysis exhausted. Last attempt: ${lastFailure}.`);
+        }
+      }
+    }
+  }
+  throw new Error(`Tomek video analysis exhausted. Last attempt: ${lastFailure}.`);
 }

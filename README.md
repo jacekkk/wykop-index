@@ -4,7 +4,7 @@ Analiza sentymentu z tagu #gielda na wykop.pl: https://wykop-index.appwrite.netw
 
 ## O projekcie
 
-Aplikacja analizuje sentyment z tagu #gielda za pomocą AI (OpenRouter lub Gemini). Składa się z trzech komponentów:
+Aplikacja analizuje sentyment z tagu #gielda za pomocą Gemini. Składa się z trzech komponentów:
 
 1. **wykop-index** - funkcja pobiera najnowsze wpisy z #gielda (z komentarzami), analizuje sentyment za pomocą AI, sprawdza sentyment Tomka (TomekIndicator®), generuje obrazek ze wskazówką, zapisuje w bazie danych i publikuje podsumowanie na Wykopie.
 2. **wykop-post** - funkcja co 5 minut sprawdza powiadomienia na Wykopie, odpowiada na @ za pomocą Gemini i zapisuje odpowiedzi w bazie danych.
@@ -33,8 +33,7 @@ Zmiany w funkcjach, `appwrite.config.json` lub workflow wdrożenia trafiające d
 `main` (w tym przez merge PR) automatycznie wdrażają obie funkcje po testach.
 Workflow **Deploy Appwrite functions** można też uruchomić ręcznie.
 
-Konfiguracja dostawców AI (OpenRouter dla sentymentu z zapasowym Gemini,
-Gemini dla odpowiedzi i filmów), obsługa
+Konfiguracja modeli Gemini dla sentymentu, odpowiedzi i filmów, obsługa
 wyszukiwania i multimediów oraz testy: [functions/AI_PROVIDERS.md](functions/AI_PROVIDERS.md).
 
 Osobne harmonogramy Cloudflare Workers dla indeksu i odpowiedzi (konfiguracja, testy i wdrożenie):
