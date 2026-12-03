@@ -49,10 +49,26 @@ const keys = { GEMINI_API_KEY: primary, GEMINI_BACKUP_API_KEY: backup };
 const models = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash'];
 const apiError = (status, message = 'private upstream error') => Object.assign(new Error(message), { status });
 
-test('quota switches to the backup on the next model and capacity advances again', async () => {
-  const h = runSentiment(keys, [apiError(429), apiError(503)]);
+test('a primary 429 can recover on the same model with the backup key', async () => {
+  const h = runSentiment(keys, [apiError(429)]);
   assert.equal(await h.result, sentiment);
-  assert.deepEqual(h.calls, [[models[0], primary], [models[1], backup], [models[2], backup]]);
+  assert.deepEqual(h.calls, [[models[0], primary], [models[0], backup]]);
+});
+
+test('after a backup 429 or 503, the next model starts on the primary key', async () => {
+  for (const status of [429, 503]) {
+    const h = runSentiment(keys, [429, status, 429, status, 429].map(code => apiError(code)));
+    assert.equal(await h.result, sentiment);
+    assert.deepEqual(h.calls, models.flatMap(model => [[model, primary], [model, backup]]));
+  }
+});
+
+test('without a distinct backup each model gets one attempt on quota exhaustion', async () => {
+  for (const secondKey of [undefined, primary]) {
+    const h = runSentiment({ ...keys, GEMINI_BACKUP_API_KEY: secondKey }, models.map(() => apiError(429)));
+    await assert.rejects(h.result, /models exhausted/);
+    assert.deepEqual(h.calls, models.map(model => [model, primary]));
+  }
 });
 
 test('a rejected primary key uses the backup on the same model, then retains it', async () => {
@@ -79,12 +95,12 @@ test('backup alone works and missing or identical credentials do not duplicate a
 test('exhaustion fails the run with safe diagnostics for Cloudflare retry', async () => {
   const h = runSentiment(keys, models.map(() => apiError(503)));
   await assert.rejects(h.result, /models exhausted.*gemini-3.6-flash.*503/);
-  assert.equal(h.calls.length, 3);
+  assert.deepEqual(h.calls, models.map(model => [model, primary]));
   assert.doesNotMatch(h.logs.join(' '), /private/);
 });
 
 test('if a backup selected after quota is invalid the next model can still use the primary', async () => {
   const h = runSentiment(keys, [apiError(429), apiError(401)]);
   assert.equal(await h.result, sentiment);
-  assert.deepEqual(h.calls, [[models[0], primary], [models[1], backup], [models[1], primary]]);
+  assert.deepEqual(h.calls, [[models[0], primary], [models[0], backup], [models[1], primary]]);
 });

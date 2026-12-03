@@ -2,13 +2,15 @@
 
 Daily sentiment tries Gemini 4 Hydrogen, Gemini 3.8 Flash, then Gemini 3.6 Flash.
 Each call uses the same Polish sentiment prompt, URL Context, local JSON
-validation, and 60-second timeout. A capacity error, quota error or invalid
+validation, and 60-second timeout. A capacity error or invalid
 response advances to the next model. Exhausting all three fails the execution
 before publication so the existing Cloudflare retry schedule applies.
 
 Use the Appwrite secret `GEMINI_API_KEY` for both functions. Daily sentiment
 can use `GEMINI_BACKUP_API_KEY` on `wykop-index` when the primary is missing
-or rejected. On HTTP 429 the next model uses the backup if available. Each
+or rejected. A 429 on the primary retries the same model once with the distinct
+backup key, when available. A second 429 or any 503 advances to the next model,
+starting with the primary if it is still usable. Each
 rejected credential is dropped for the rest of the execution. Keys in the
 same Google project share rate limits. Each scheduled execution starts a fresh
 model sequence.

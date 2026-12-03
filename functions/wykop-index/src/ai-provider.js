@@ -9,12 +9,11 @@ export async function generateSentiment({ generate, env = process.env, log }) {
   const primary = env.GEMINI_API_KEY?.trim();
   const backup = env.GEMINI_BACKUP_API_KEY?.trim();
   const keys = new Set([primary, backup].filter(Boolean));
-  let [key] = keys;
-  if (!key) throw new Error('Gemini sentiment requires an API key.');
+  if (!keys.size) throw new Error('Gemini sentiment requires an API key.');
 
   let lastFailure;
   for (const model of sentimentModels) {
-    while (true) {
+    for (const key of keys) {
       const role = key === primary ? 'primary' : 'backup';
       log(`Using Gemini sentiment model ${model} with the ${role} key.`);
       try {
@@ -26,13 +25,10 @@ export async function generateSentiment({ generate, env = process.env, log }) {
         log(`Gemini sentiment attempt failed: ${lastFailure}.`);
         if (credentialRejected(error)) {
           keys.delete(key);
-          [key] = keys;
-          if (!key) throw new Error(`Gemini sentiment credential rejected by ${lastFailure}.`);
+          if (!keys.size) throw new Error(`Gemini sentiment credential rejected by ${lastFailure}.`);
           continue;
         }
-        // A 429 advances the model even when both keys belong to the same project.
-        if (error?.status === 429 && keys.has(backup)) key = backup;
-        break;
+        if (error?.status !== 429) break;
       }
     }
   }
