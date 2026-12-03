@@ -30,18 +30,10 @@ export default async ({ req, res, log: baseLog, error }) => {
 
     const tablesDB = new sdk.TablesDB(client);
 
+    // Reserve the final minute of the 300-second execution for publishing and bookkeeping.
+    const mentionGenerationDeadline = Date.now() + 240_000;
+    const mentionRequestTimeoutMs = 45_000;
     // All mention replies use Gemini, including text-only threads.
-    const primaryAi = () => new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-    });
-    
-    const backupAi = () => new GoogleGenAI({
-      apiKey: process.env.GEMINI_BACKUP_API_KEY || process.env.GEMINI_API_KEY,
-    });
-
-    let ai = primaryAi;
-
-    let model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
     const systemInstruction = `You are KrachSmieciuchIndex, a helpful assistant that responds to questions about stock markets, investing, and economics on Wykop, a Polish social media platform.
     
     BEHAVIORAL RULES:
@@ -61,7 +53,7 @@ export default async ({ req, res, log: baseLog, error }) => {
     // --- WEB SEARCH GROUNDING ---
     // We pre-fetch web search results ourselves (does NOT count against Gemini RPD) and inject
     // them into the prompt, so grounding needs only ONE generateContent call. Provider: Tavily or Brave.
-    const searchProvider = (process.env.SEARCH_PROVIDER || 'tavily').toLowerCase();
+    const searchProvider = process.env.SEARCH_PROVIDER?.trim().toLowerCase() || 'tavily';
     const webSearchTimeoutMs = 8000;
     const webSearchConcurrency = 4;
 
@@ -134,46 +126,48 @@ export default async ({ req, res, log: baseLog, error }) => {
       }
     };
 
-    // Keep Gemini retries within the function's 300-second execution timeout.
-    const retryWithBackoff = async (fn, maxAttempts = 4, delayMs = 5000) => {
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          const fallbackModel = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.6-flash';
+    const generateMentionReplies = async (contents) => {
+      const primaryKey = process.env.GEMINI_API_KEY?.trim();
+      const backupKey = process.env.GEMINI_BACKUP_API_KEY?.trim();
+      const keys = new Set([primaryKey, backupKey].filter(Boolean));
+      if (!keys.size) throw new Error('Gemini mention replies require an API key.');
 
-          switch (attempt) {
-            case 1:
-              ai = primaryAi;
-              model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-              log(`Attempt 1: Using primary AI instance and ${model} model`);
-              break;
-            case 2:
-              log(`Attempt 2: Using backup AI instance and ${model} model`);
-              ai = backupAi;
-              break;
-            case 3:
-              log(`Attempt 3: Using primary AI instance and ${fallbackModel} model`);
-              ai = primaryAi;
-              model = fallbackModel;
-              break;
-            case 4:
-              log(`Attempt 4: Final attempt with backup AI instance and ${fallbackModel} model`);
-              ai = backupAi;
-              model = fallbackModel;
-              break;
+      const models = new Set([
+        process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
+        process.env.GEMINI_FALLBACK_MODEL?.trim() || 'gemini-3.1-flash-lite',
+      ]);
+      let lastFailure;
+      for (const model of models) {
+        for (const apiKey of keys) {
+          const timeout = Math.min(mentionRequestTimeoutMs, mentionGenerationDeadline - Date.now());
+          if (timeout <= 0) throw new Error('Gemini mention reply time budget exhausted.');
+          log(`Using Gemini mention model ${model} with the ${apiKey === primaryKey ? 'primary' : 'backup'} key.`);
+          try {
+            const response = await new GoogleGenAI({ apiKey }).models.generateContent({
+              model,
+              contents,
+              config: {
+                httpOptions: { timeout },
+                systemInstruction,
+                tools: [{ urlContext: {} }],
+              },
+            });
+            return parseRepliesResponse(response.text);
+          } catch (err) {
+            const status = Number.isInteger(err?.status) ? `HTTP ${err.status}` : 'request or response validation failed';
+            lastFailure = `${model} (${status})`;
+            log(`Gemini mention attempt failed: ${lastFailure}.`);
+            if (err?.status === 401 || err?.status === 403 ||
+                (err?.status === 400 && /API_KEY_(?:INVALID|EXPIRED)|API key (?:not valid|expired)/i.test(err.message))) {
+              keys.delete(apiKey);
+              if (!keys.size) throw new Error(`Gemini mention credential rejected by ${lastFailure}.`);
+              continue;
+            }
+            if (err?.status !== 429) break;
           }
-
-          const tools = [{ urlContext: {} }];
-
-          return await fn(tools);
-        } catch (err) {
-          if (attempt === maxAttempts) {
-            throw err;
-          }
-          
-          log(`Attempt ${attempt} failed: ${err.message}. Retrying in ${delayMs/1000}s...`);
-          await new Promise(resolve => setTimeout(resolve, delayMs));
         }
       }
+      throw new Error(`Gemini mention models exhausted. Last attempt: ${lastFailure}.`);
     };
 
     // Get current UTC time and calculate Poland offset (UTC+1 or UTC+2 depending on DST)
@@ -262,13 +256,15 @@ export default async ({ req, res, log: baseLog, error }) => {
       const includedImageUrls = [];
       const includedImageSources = [];
       let totalBytes = 0;
+      const imageDeadline = Math.min(Date.now() + 30_000, mentionGenerationDeadline);
 
       for (let i = 0; i < imageUrls.length; i++) {
-        if (imageParts.length >= maxImages) break;
+        const timeout = Math.min(8000, imageDeadline - Date.now());
+        if (imageParts.length >= maxImages || timeout <= 0) break;
         const imageUrl = imageUrls[i];
 
         try {
-          const imageResponse = await fetch(imageUrl);
+          const imageResponse = await fetch(imageUrl, { signal: AbortSignal.timeout(timeout) });
           if (!imageResponse.ok) {
             log(`Skipping image attachment (fetch failed): ${imageUrl} (${imageResponse.status})`);
             continue;
@@ -519,69 +515,42 @@ export default async ({ req, res, log: baseLog, error }) => {
       
       Wpisy: ${JSON.stringify(parsedNotifications)}`;
 
-      log('Using Gemini for all mention replies.');
-      mentionsResult = await retryWithBackoff(async (tools) => {
-        log(`Tools enabled: ${JSON.stringify(tools.map(t => Object.keys(t)[0]))}`);
+      const {
+        imageParts,
+        includedImageUrls,
+        includedImageSources,
+        videoParts,
+        includedYouTubeUrls,
+        includedYouTubeSources,
+        nonYouTubeEmbedUrls,
+        nonYouTubeEmbedSources,
+      } = await buildMediaAttachmentParts(parsedNotifications);
+      const mentionsContents = [...imageParts, ...videoParts];
+      const mediaInfoBlocks = [];
 
-        const {
-          imageParts,
-          includedImageUrls,
-          includedImageSources,
-          videoParts,
-          includedYouTubeUrls,
-          includedYouTubeSources,
-          nonYouTubeEmbedUrls,
-          nonYouTubeEmbedSources,
-        } = await buildMediaAttachmentParts(parsedNotifications);
-        const mentionsContents = [...imageParts, ...videoParts];
-        const mediaInfoBlocks = [];
+      if (includedImageUrls.length > 0) {
+        log(`Included ${includedImageUrls.length} image attachments for multimodal analysis`);
+        mediaInfoBlocks.push(`Dolaczone obrazy (w kolejnosci — kazdy obraz jest zalaczony jako multimodal inline data):\n${includedImageUrls.map((url, index) => `${index + 1}. ${url} [${includedImageSources[index]}]`).join('\n')}`);
+      }
 
-        if (includedImageUrls.length > 0) {
-          log(`Included ${includedImageUrls.length} image attachments for multimodal analysis`);
-          mediaInfoBlocks.push(`Dolaczone obrazy (w kolejnosci — kazdy obraz jest zalaczony jako multimodal inline data):\n${includedImageUrls.map((url, index) => `${index + 1}. ${url} [${includedImageSources[index]}]`).join('\n')}`);
-        }
+      if (includedYouTubeUrls.length > 0) {
+        log(`Included ${includedYouTubeUrls.length} YouTube embeds for multimodal video analysis`);
+        mediaInfoBlocks.push(`Dolaczone filmy YouTube (w kolejnosci — kazdy film jest zalaczony jako fileData):\n${includedYouTubeUrls.map((url, index) => `${index + 1}. ${url} [${includedYouTubeSources[index]}]`).join('\n')}`);
+      }
 
-        if (includedYouTubeUrls.length > 0) {
-          log(`Included ${includedYouTubeUrls.length} YouTube embeds for multimodal video analysis`);
-          mediaInfoBlocks.push(`Dolaczone filmy YouTube (w kolejnosci — kazdy film jest zalaczony jako fileData):\n${includedYouTubeUrls.map((url, index) => `${index + 1}. ${url} [${includedYouTubeSources[index]}]`).join('\n')}`);
-        }
+      if (nonYouTubeEmbedUrls.length > 0) {
+        log(`Found ${nonYouTubeEmbedUrls.length} non-YouTube embed URLs (urlContext)`);
+        mediaInfoBlocks.push(`Dodatkowe linki osadzone — NIE sa to obrazy (sprobuj otworzyc te URL-e, zeby odczytac tresc):\n${nonYouTubeEmbedUrls.map((url, index) => `${index + 1}. ${url} [${nonYouTubeEmbedSources[index]}]`).join('\n')}`);
+      }
 
-        if (nonYouTubeEmbedUrls.length > 0) {
-          log(`Found ${nonYouTubeEmbedUrls.length} non-YouTube embed URLs (urlContext)`);
-          mediaInfoBlocks.push(`Dodatkowe linki osadzone — NIE sa to obrazy (sprobuj otworzyc te URL-e, zeby odczytac tresc):\n${nonYouTubeEmbedUrls.map((url, index) => `${index + 1}. ${url} [${nonYouTubeEmbedSources[index]}]`).join('\n')}`);
-        }
+      if (mediaInfoBlocks.length > 0) {
+        mentionsContents.push({ text: mediaInfoBlocks.join('\n\n') });
+      } else {
+        log('No supported image or YouTube attachments were included in multimodal request');
+      }
 
-        if (mediaInfoBlocks.length > 0) {
-          mentionsContents.push({ text: mediaInfoBlocks.join('\n\n') });
-        } else {
-          log('No supported image or YouTube attachments were included in multimodal request');
-        }
-
-        mentionsContents.push({ text: mentionsPrompt });
-
-        const mentionsResponse = await ai().models.generateContent({
-          model: model,
-          contents: mentionsContents,
-          config: {
-            httpOptions: {
-              timeout: 45_000,
-            },
-            systemInstruction: systemInstruction,
-            tools: tools,
-          },
-        });
-
-        log("Mentions response: " + JSON.stringify(mentionsResponse.text));
-
-        if (!mentionsResponse.text) {
-          log("Empty .text — finishReason: " + JSON.stringify(mentionsResponse.candidates?.[0]?.finishReason));
-          log("promptFeedback: " + JSON.stringify(mentionsResponse.promptFeedback));
-          log("candidate parts: " + JSON.stringify(mentionsResponse.candidates?.[0]?.content?.parts));
-          throw new Error("Mentions response text is empty or undefined");
-        }
-
-        return parseRepliesResponse(mentionsResponse.text);
-      });
+      mentionsContents.push({ text: mentionsPrompt });
+      mentionsResult = await generateMentionReplies(mentionsContents);
 
       mentionsResult = applyCurrentQuoteGuard(mentionsResult, parsedNotifications);
     }

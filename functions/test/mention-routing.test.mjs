@@ -7,7 +7,10 @@ import test from 'node:test';
 
 // Run the real entrypoint with isolated SDK stubs and an allowlisted fetch mock.
 // Every request, including Wykop writes, stays inside this test process.
-async function runMentions(t, { comments = [], failures = [], idle = false, noBackupKey = false, earningsRun } = {}) {
+async function runMentions(t, {
+  comments = [], failures = [], idle = false, noBackupKey = false,
+  earningsRun, useModelOverrides = false, searchFails = false, elapsedOnFailure = 0,
+} = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of ['main.js', 'ai-response.js', 'utils.js', 'earnings.js', 'sec-filings.js', 'sec-results.js']) {
@@ -51,7 +54,8 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
     APPWRITE_API_KEY: 'test-appwrite', WYKOP_REFRESH_TOKEN: 'test-wykop',
     AI_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'test-openrouter', OPENROUTER_MODEL: 'other/model:free',
     GEMINI_API_KEY: 'test-primary', GEMINI_BACKUP_API_KEY: noBackupKey ? '' : 'test-backup',
-    GEMINI_MODEL: 'test-primary-model', GEMINI_FALLBACK_MODEL: 'test-fallback-model',
+    GEMINI_MODEL: useModelOverrides ? 'test-primary-model' : '',
+    GEMINI_FALLBACK_MODEL: useModelOverrides ? 'test-fallback-model' : '',
     SEARCH_PROVIDER: 'tavily', TAVILY_API_KEY: 'test-search',
   };
   const previousEnv = Object.fromEntries(Object.keys(fakeEnv).map(key => [key, process.env[key]]));
@@ -77,7 +81,10 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
     generate(apiKey, request) {
       generations.push({ apiKey, ...request });
       const failure = failures[generations.length - 1];
-      if (failure) throw failure;
+      if (failure) {
+        t.mock.timers.setTime(Date.now() + elapsedOnFailure);
+        throw failure;
+      }
       return { text: '[]' };
     },
   };
@@ -104,7 +111,10 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : [notification] });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=2') return Response.json({ data: [] });
     if (url === 'https://wykop.pl/api/v3/entries/123/comments?page=1&limit=50') return Response.json({ data: comments });
-    if (url === 'https://api.tavily.com/search') return Response.json({ results: [{ title: 'Wyniki', url: 'https://example.com/results', content: 'Dane z raportu.' }] });
+    if (url === 'https://api.tavily.com/search') {
+      if (searchFails) return new Response(null, { status: 503 });
+      return Response.json({ results: [{ title: 'Wyniki', url: 'https://example.com/results', content: 'Dane z raportu.' }] });
+    }
     if (url === 'https://example.com/chart.png') return new Response('test image bytes', { headers: { 'Content-Type': 'image/png' } });
     if (url === 'https://wykop.pl/api/v3/notifications/entries/notification-1' && options.method === 'PUT') return Response.json({});
     assert.fail(`Unexpected request: ${options.method || 'GET'} ${url}`);
@@ -115,17 +125,17 @@ async function runMentions(t, { comments = [], failures = [], idle = false, noBa
     res: { empty: () => ({ status: 204 }), json: (body, status) => ({ body, status }) },
     log: message => logs.push(message), error: message => errors.push(message),
   });
-  assert.deepEqual(errors, []);
-  assert.deepEqual(result, { status: 204 });
+  if (result.status === 204) assert.deepEqual(errors, []);
   assert.ok(requests.every(request => !request.url.startsWith('https://openrouter.ai/')));
-  return { generations, requests, delays, logs };
+  return { generations, requests, delays, logs, result, errors };
 }
 
 test('text-only mentions use Gemini even with OpenRouter explicitly configured', async t => {
-  const { generations } = await runMentions(t);
+  const { generations, result } = await runMentions(t);
+  assert.equal(result.status, 204);
   assert.equal(generations.length, 1);
   assert.equal(generations[0].apiKey, 'test-primary');
-  assert.equal(generations[0].model, 'test-primary-model');
+  assert.equal(generations[0].model, 'gemini-3.5-flash-lite');
   assert.deepEqual(generations[0].config.tools, [{ urlContext: {} }]);
   const prompt = generations[0].contents.at(-1).text;
   assert.match(prompt, /Dane z raportu/);
@@ -133,31 +143,58 @@ test('text-only mentions use Gemini even with OpenRouter explicitly configured',
 });
 
 test('Gemini receives images and YouTube embeds from other comments in the same thread', async t => {
-  const { generations } = await runMentions(t, { comments: [{
+  const { generations, requests, result } = await runMentions(t, { failures: [apiError(503)], comments: [{
     id: 456, author: { username: 'another-user' }, content: 'Zalaczniki do dyskusji.',
     votes: { up: 1 }, created_at: '2026-11-18 12:45:00',
     media: { photo: { url: 'https://example.com/chart.png' }, embed: { url: 'https://www.youtube.com/watch?v=test-video' } },
   }] });
-  assert.equal(generations.length, 1);
+  assert.equal(result.status, 204);
+  assert.deepEqual(generations.map(({ model }) => model), ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+  assert.equal(requests.filter(({ url }) => url === 'https://example.com/chart.png').length, 1);
+  assert.deepEqual(generations[1].contents, generations[0].contents);
   assert.deepEqual(generations[0].contents[0], {
     inlineData: { mimeType: 'image/png', data: Buffer.from('test image bytes').toString('base64') },
   });
   assert.deepEqual(generations[0].contents[1], { fileData: { fileUri: 'https://www.youtube.com/watch?v=test-video' } });
 });
 
-test('mention retries retain the primary/backup key and model sequence', async t => {
-  const { generations, delays } = await runMentions(t, { failures: Array.from({ length: 3 }, () => new Error('503 UNAVAILABLE')) });
+const apiError = status => Object.assign(new Error('Provider failure'), { status });
+
+test('mention quota errors try the backup key on each configured model', async t => {
+  const { generations, delays, result } = await runMentions(t, {
+    useModelOverrides: true, failures: [apiError(429), apiError(503), apiError(429)],
+  });
+  assert.equal(result.status, 204);
   assert.deepEqual(generations.map(({ apiKey, model }) => [apiKey, model]), [
     ['test-primary', 'test-primary-model'], ['test-backup', 'test-primary-model'],
     ['test-primary', 'test-fallback-model'], ['test-backup', 'test-fallback-model'],
   ]);
-  assert.deepEqual(delays, [5000, 5000, 5000]);
+  assert.deepEqual(delays, []);
   assert.ok(generations.every(({ config }) => config.httpOptions.timeout === 45_000));
 });
 
-test('mention retries reuse the primary key when no backup key exists', async t => {
-  const { generations } = await runMentions(t, { noBackupKey: true, failures: [new Error('503 UNAVAILABLE')] });
-  assert.deepEqual(generations.map(({ apiKey }) => apiKey), ['test-primary', 'test-primary']);
+test('a missing backup advances to the next model on quota error', async t => {
+  const { generations, result } = await runMentions(t, { noBackupKey: true, failures: [apiError(429)] });
+  assert.equal(result.status, 204);
+  assert.deepEqual(generations.map(({ apiKey, model }) => [apiKey, model]), [
+    ['test-primary', 'gemini-3.5-flash-lite'], ['test-primary', 'gemini-3.1-flash-lite'],
+  ]);
+});
+
+test('when the mention time budget expires the next poll can still see the notification', async t => {
+  const { generations, requests, result } = await runMentions(t, {
+    failures: [apiError(503)], elapsedOnFailure: 240_000,
+  });
+  assert.equal(result.status, 500);
+  assert.equal(generations.length, 1);
+  assert.ok(requests.every(request => request.method !== 'PUT'));
+});
+
+test('external search failure leaves the model with an explicit empty search result list', async t => {
+  const { generations, result } = await runMentions(t, { searchFails: true });
+  assert.equal(result.status, 204);
+  const prompt = generations[0].contents.at(-1).text;
+  assert.match(prompt, /"searchResults":\[\]/);
 });
 
 test('an idle poll makes no Gemini or OpenRouter generation request', async t => {
