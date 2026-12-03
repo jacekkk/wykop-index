@@ -868,7 +868,7 @@ export default async ({ req, res, log: baseLog, error }) => {
 
 ${previewLines.join('\n')}
 
-Po zamknięciu sesji sprawdzimy wyniki każdej z tych spółek. Na brakujące dane EPS czekamy do 20:00 czasu nowojorskiego.
+Wyniki pojawią się na tagu po zamknięciu sesji.
 Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.appwrite.network/#earnings).
 
 #gielda #wykopindex #krachsmieciuchindex`;
@@ -930,13 +930,13 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
             log(`Earnings for ${todayET} already posted, skipping.`);
           } else {
             const currentData = await fetchEarnings(todayET, JSON.parse(currentDoc.earnings), { log });
-            const reported = currentData.filter(entry => Number.isFinite(entry.epsActual)).length;
-            if (reported < currentData.length && isWithinRetryWindow) {
+            const reportedEps = currentData.filter(entry => Number.isFinite(entry.epsActual));
+            if (reportedEps.length < currentData.length && isWithinRetryWindow) {
               await tablesDB.updateRow({
                 databaseId: DATABASE_ID, tableId: EARNINGS_COLLECTION, rowId: currentDoc.$id,
                 data: { earnings: JSON.stringify(currentData) },
               });
-              log(`EPS available for ${reported}/${currentData.length} companies. Checking again until 20:00 ET.`);
+              log(`EPS available for ${reportedEps.length}/${currentData.length} companies. Checking again until 20:00 ET.`);
             } else {
               const marketChangePcts = await fetchMarketChangePcts(currentData.map(e => e.symbol));
               const resultsWithReaction = currentData.map(entry => {
@@ -956,13 +956,14 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
 
               const lines = resultsWithReaction.map(formatEarningsLine);
               const formattedDate = todayET.split('-').reverse().join('.');
+              const gaapNote = reportedEps.length > 0 && reportedEps.every(entry => entry.epsSource === 'SEC EDGAR (GAAP)')
+                ? '_EPS na podstawie danych GAAP._\n\n'
+                : '';
 
               const postContent = `**Wyniki kwartalne - ${formattedDate}**
 Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.appwrite.network/#earnings).
 
-Dostępne dane EPS: ${reported}/${currentData.length} spółek.
-
-${lines.join('\n\n')}
+${gaapNote}${lines.join('\n\n')}
 
 #gielda #wykopindex #krachsmieciuchindex`;
 

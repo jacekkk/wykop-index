@@ -109,16 +109,15 @@ export function formatEarningsLine(entry) {
     const est = entry.epsEstimated;
     const comparison = est == null ? '' : ` ${entry.epsActual >= est ? '✅' : '❌'} (est. ${formatEps(est)})`;
     const surprise = entry.surprise == null ? '' : ` ${signedPct(entry.surprise)}`;
-    lines.push(`EPS **${formatEps(entry.epsActual)}**${comparison}${surprise} · ${entry.epsSource || 'Finnhub'}`);
+    lines.push(`EPS **${formatEps(entry.epsActual)}**${comparison}${surprise}`);
   } else {
     lines.push('Oczekujemy na dane EPS.');
   }
   const revenue = formatRevenue(entry.revenueActual);
-  if (revenue != null) lines.push(`Rev. **${revenue}** · ${entry.revenueSource || 'Finnhub'}`);
+  if (revenue != null) lines.push(`Rev. **${revenue}**`);
   if (Number.isFinite(entry.changePct) && (entry.epsActual != null || revenue != null)) {
     lines.push(`Reakcja: **${signedPct(entry.changePct)}**`);
   }
-  if (entry.releaseUrl) lines.push(`[Raport spółki w EDGAR](${entry.releaseUrl})`);
   return lines.join('\n');
 }
 

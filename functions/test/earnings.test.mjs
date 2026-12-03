@@ -21,8 +21,9 @@ test('issuer actuals supersede calendar data and use the most recent quarter and
   assert.equal(entry.revenueActual, 15000);
   assert.equal(entry.surprise, null);
   assert.equal(entry.epsEstimated, null);
-  assert.match(formatEarningsLine(entry), /GAAP/);
-  assert.ok(formatEarningsLine(entry).includes(url));
+  assert.equal(entry.epsSource, 'SEC EDGAR (GAAP)');
+  assert.equal(entry.releaseUrl, url);
+  assert.equal(formatEarningsLine(entry), '[AA](https://finance.yahoo.com/quote/AA)\nEPS **-1.25**\nRev. **$15000.00**');
 });
 
 test('rejects outdated, annual-only or adjusted statements', () => {
@@ -32,7 +33,7 @@ test('rejects outdated, annual-only or adjusted statements', () => {
   assert.deepEqual(parseEarningsRelease(html.replace('in thousands', 'non-GAAP, in thousands'), date), empty);
 });
 
-test('preserves preview order, links unparsed filings, and uses dated Finnhub actuals including zero', async () => {
+test('preserves preview order and filing URLs and uses dated Finnhub actuals including zero', async () => {
   const roster = ['FIRST', 'LATE', 'UNKNOWN'].map(symbol => ({ symbol, date }));
   const rows = await fetchEarnings(date, roster, {
     log() {},
@@ -48,7 +49,8 @@ test('preserves preview order, links unparsed filings, and uses dated Finnhub ac
   assert.deepEqual(rows.map(row => row.symbol), roster.map(row => row.symbol));
   assert.equal(rows[0].releaseUrl, url);
   assert.match(formatEarningsLine(rows[0]), /Oczekujemy/);
-  assert.match(formatEarningsLine(rows[1]), /0\.00.*Finnhub/);
+  assert.equal(rows[1].epsSource, 'Finnhub');
+  assert.equal(formatEarningsLine(rows[1]), '[LATE](https://finance.yahoo.com/quote/LATE)\nEPS **0.00** ✅ (est. 0.00)');
   assert.equal(rows[1].surprise, null);
   assert.match(formatEarningsLine(rows[2]), /UNKNOWN[\s\S]*Oczekujemy/);
 });

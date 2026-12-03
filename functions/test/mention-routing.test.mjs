@@ -27,7 +27,12 @@ async function runMentions(t, {
       export class TablesDB {
         async listRows({ tableId }) {
           const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
-          return { rows: tableId === 'earnings' && run ? [run.doc] : [] };
+          return { rows: tableId === 'earnings' && run?.doc ? [run.doc] : [] };
+        }
+        async createRow({ rowId, data }) {
+          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
+          run.doc = { $id: rowId, ...data };
+          return run.doc;
         }
         async updateRow({ data }) {
           Object.assign(globalThis[Symbol.for('wykop.mention-test')].earningsRun.doc, data);
@@ -101,6 +106,11 @@ async function runMentions(t, {
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
     if (earningsRun) {
+      if (url.startsWith('https://api.nasdaq.com/api/calendar/earnings')) {
+        return Response.json({ data: { rows: [
+          { symbol: 'DELL', name: 'Dell Technologies', time: 'time-after-hours', marketCap: 100_000_000_000 },
+        ] } });
+      }
       if (url === 'https://www.sec.gov/files/company_tickers.json') return Response.json({ 0: { ticker: 'OTHER', cik_str: 123 } });
       if (url.startsWith('https://finnhub.io/')) return Response.json({ earningsCalendar: [] });
       if (url.startsWith('https://fc.yahoo.com') || url.includes('/test/getcrumb')) return new Response(null, { status: 503 });
@@ -212,8 +222,20 @@ test('after the deadline a fully pending preview still produces one results post
   assert.equal(posts.length, 1);
   const content = JSON.parse(posts[0].body).data.content;
   assert.match(content, /24\.11\.2026/);
-  assert.match(content, /0\/2/);
+  assert.doesNotMatch(content, /Dostępne dane EPS|EPS na podstawie danych GAAP/);
   assert.match(content, /DELL[\s\S]+Oczekujemy[\s\S]+ADSK[\s\S]+Oczekujemy/);
   assert.equal(doc.posted, true);
   assert.deepEqual(JSON.parse(doc.earnings).map(row => row.symbol), ['DELL', 'ADSK']);
+});
+
+test('the morning preview keeps the original wording and ticker layout', async t => {
+  const earningsRun = { now: '2026-11-24T09:05:00Z' };
+  const { requests } = await runMentions(t, { idle: true, earningsRun });
+  const posts = requests.filter(r => r.url === 'https://wykop.pl/api/v3/entries');
+  assert.equal(posts.length, 1);
+  const content = JSON.parse(posts[0].body).data.content;
+  assert.ok(content.includes('[DELL](https://finance.yahoo.com/quote/DELL) (Dell Technologies) — 🌙'));
+  assert.match(content, /Wyniki pojawią się na tagu po zamknięciu sesji\./);
+  assert.doesNotMatch(content, /20:00/);
+  assert.deepEqual(JSON.parse(earningsRun.doc.earnings).map(row => row.symbol), ['DELL']);
 });
