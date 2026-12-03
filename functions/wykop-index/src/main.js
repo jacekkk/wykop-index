@@ -2,7 +2,7 @@ import * as sdk from 'node-appwrite';
 import { InputFile } from 'node-appwrite/file';
 import { GoogleGenAI } from '@google/genai';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { generateSentiment } from './ai-provider.js';
+import { generateSentiment, generateTomekAnalysis } from './ai-provider.js';
 import { parseSentimentResponse } from './ai-response.js';
 import {
   formatDateTime,
@@ -30,12 +30,6 @@ export default async ({ req, res, log: baseLog, error }) => {
     const tablesDB = new sdk.TablesDB(client);
     const storage = new sdk.Storage(client);
 
-    // The optional video analysis uses its existing Flash settings.
-    const getGemini = () => new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-    });
-
-    let model;
     const systemInstruction = `You are a helpful assistant that analyzes sentiment about stock markets on a Polish social media platform.
     The username of an account from which your responses are posted is KrachSmieciuchIndex.
 
@@ -44,35 +38,6 @@ export default async ({ req, res, log: baseLog, error }) => {
     - When quoting the users, do not censor their language - use an exact quote.
 
     CRITICAL: You MUST respond with ONLY raw JSON. DO NOT wrap your response in markdown code blocks. DO NOT add any text before or after the JSON. Your entire response must be valid JSON that can be directly parsed.`;
-
-    // Bounded Gemini attempts for Tomek video analysis.
-    // Cloudflare manages whole-run retries.
-    const maxAttempts = 3;
-
-    const retryWithBackoff = async (fn, delayMs = 5000) => {
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-          const backupModel = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.6-flash';
-
-          if (attempt === 1) {
-            model = primaryModel;
-            log(`Using ${model}`);
-          } else if (attempt === maxAttempts) {
-            model = backupModel;
-            log(`Switching to ${model} for final attempt`);
-          }
-          return await fn();
-        } catch (err) {
-          if (attempt === maxAttempts) {
-            throw err;
-          }
-          
-          log(`Attempt ${attempt} failed: ${err.message}. Retrying in ${delayMs/1000}s...`);
-          await new Promise(resolve => setTimeout(resolve, delayMs));
-        }
-      }
-    };
 
     log("Authenticating with Wykop API...");
 
@@ -273,7 +238,7 @@ export default async ({ req, res, log: baseLog, error }) => {
     
     Wpisy: ${JSON.stringify(parsedData)}`;
 
-    const sentimentResult = await generateSentiment({
+    const { sentiment: sentimentResult, modelsWith503 } = await generateSentiment({
       log,
       generate: async (model, apiKey) => {
         const response = await new GoogleGenAI({ apiKey }).models.generateContent({
@@ -338,33 +303,33 @@ export default async ({ req, res, log: baseLog, error }) => {
 
 WAŻNE: Odpowiedz tylko samą analizą, bez żadnych dodatkowych komentarzy.`;
 
-            await retryWithBackoff(async () => {
-              const videoResponse = await getGemini().models.generateContent({
-                model: model,
-                contents: [
-                  { fileData: { fileUri: videoUrl } },
-                  { text: tomekVideoPrompt },
-                ],
-                config: {
-                  httpOptions: { timeout: 60_000 },
-                  systemInstruction: 'You are a helpful assistant. Always respond in Polish.',
-                },
-              });
-
-              log("Tomek video response: " + JSON.stringify(videoResponse.text));
-
-              const analysis = videoResponse.text?.trim();
-              if (!analysis) {
-                throw new Error("Tomek video response is empty");
-              }
-
-              tomekVideoResult = {
-                analysis,
-                videoTitle: videoTitle ?? videoUrl,
-                videoUrl,
-                videoPublishedAt,
-              };
+            const analysis = await generateTomekAnalysis({
+              modelsWith503,
+              log,
+              generate: async (model, apiKey) => {
+                const response = await new GoogleGenAI({ apiKey }).models.generateContent({
+                  model,
+                  contents: [
+                    { fileData: { fileUri: videoUrl } },
+                    { text: tomekVideoPrompt },
+                  ],
+                  config: {
+                    httpOptions: { timeout: 60_000 },
+                    systemInstruction: 'You are a helpful assistant. Always respond in Polish.',
+                  },
+                });
+                const text = response.text?.trim();
+                if (!text) throw new Error('Tomek video response is empty');
+                return text;
+              },
             });
+            log("Tomek video response: " + JSON.stringify(analysis));
+            tomekVideoResult = {
+              analysis,
+              videoTitle: videoTitle ?? videoUrl,
+              videoUrl,
+              videoPublishedAt,
+            };
           } else {
             log('Skipping Tomkowe Kreski analysis because the latest video is outside the 48-hour window');
           }

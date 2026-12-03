@@ -15,11 +15,13 @@ rejected credential is dropped for the rest of the execution. Keys in the
 same Google project share rate limits. Each scheduled execution starts a fresh
 model sequence.
 
-Tomek video analysis uses `GEMINI_MODEL` (default `gemini-3.8-flash`) and
-`GEMINI_FALLBACK_MODEL` (default `gemini-3.6-flash`). It uses the primary
-key and may be skipped on failure.
+Tomek video analysis tries Hydrogen, then 3.8 Flash. It skips each of those
+models that returned a 503 during sentiment and adds 3.6 Flash as the final
+option when either was skipped. Each selected model tries the primary key
+before the distinct backup key, with up to four calls total. If all attempts
+fail, the daily index can still publish without the video analysis.
 
-On `wykop-post`, those variables override the mention defaults
+On `wykop-post`, `GEMINI_MODEL` and `GEMINI_FALLBACK_MODEL` override the mention defaults
 `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite`. A 429 tries the same
 model with the distinct backup key when configured. A 503 advances to the
 next model. Each batch prepares attachments once and allows up to four

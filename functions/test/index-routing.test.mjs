@@ -12,7 +12,7 @@ const stateKey = Symbol.for('wykop.index-routing-test');
 
 // Exercise the real entrypoint. All inference, Wykop writes, storage, and SDK
 // calls stay inside isolated stubs and an allowlisted fetch mock.
-async function runIndex(t, { sentimentFailures = [], videoFailures = [] } = {}) {
+async function runIndex(t, { sentimentFailures = [], videoFailures = [], backupKey = 'test-backup' } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-index-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of ['main.js', 'ai-provider.js', 'ai-response.js', 'utils.js']) {
@@ -70,7 +70,7 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [] } = {}) 
     APPWRITE_API_KEY: 'test-appwrite', WYKOP_API_KEY: 'test-wykop-key',
     WYKOP_API_SECRET: 'test-wykop-secret', WYKOP_REFRESH_TOKEN: 'test-refresh',
     AI_PROVIDER: 'gemini', OPENROUTER_API_KEY: 'test-router', OPENROUTER_MODEL: 'test/sentiment:free',
-    GEMINI_API_KEY: 'test-gemini', GEMINI_BACKUP_API_KEY: 'test-backup', GEMINI_MODEL: 'test-primary-model', GEMINI_FALLBACK_MODEL: 'test-fallback-model',
+    GEMINI_API_KEY: 'test-gemini', GEMINI_BACKUP_API_KEY: backupKey, GEMINI_MODEL: 'test-primary-model', GEMINI_FALLBACK_MODEL: 'test-fallback-model',
     BULLISH_VIDEO_URLS: '', BEARISH_VIDEO_URLS: '',
   };
   const previousEnv = Object.fromEntries(Object.keys(fakeEnv).map(key => [key, process.env[key]]));
@@ -82,12 +82,7 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [] } = {}) 
     }
   });
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-20T20:00:00Z') });
-  const requests = [], sentimentGenerations = [], videoGenerations = [], saved = [], errors = [], delays = [];
-  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
-    delays.push(delay);
-    queueMicrotask(callback);
-    return 0;
-  });
+  const requests = [], sentimentGenerations = [], videoGenerations = [], saved = [], errors = [];
   globalThis[stateKey] = {
     saved,
     generate(apiKey, request) {
@@ -124,10 +119,10 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [] } = {}) 
   assert.equal(routerRequests.length, 0);
   const posts = requests.filter(({ url, method }) => url === 'https://wykop.pl/api/v3/entries' && method === 'POST');
   assert.equal(posts.length, 1, 'provider routing must not duplicate the index post');
-  return { sentimentGenerations, videoGenerations, saved: saved[0], errors, delays, post: JSON.parse(posts[0].body).data };
+  return { sentimentGenerations, videoGenerations, saved: saved[0], errors, post: JSON.parse(posts[0].body).data };
 }
 
-test('index uses Hydrogen sentiment with URL context and sends Tomek video to Flash', async t => {
+test('index uses Hydrogen sentiment with URL context and also sends Tomek video to Hydrogen', async t => {
   const result = await runIndex(t);
   assert.deepEqual(result.errors, []);
   assert.equal(result.saved.summary, sentiment.summary);
@@ -139,37 +134,62 @@ test('index uses Hydrogen sentiment with URL context and sends Tomek video to Fl
   assert.deepEqual(analysis.config.tools, [{ urlContext: {} }]);
   const video = result.videoGenerations[0];
   assert.equal(video.apiKey, 'test-gemini');
-  assert.equal(video.model, 'test-primary-model');
+  assert.equal(video.model, 'gemini-4-hydrogen');
   assert.equal(video.config.httpOptions.timeout, 60_000);
   assert.deepEqual(video.contents[0], { fileData: { fileUri: videoUrl } });
   assert.equal(JSON.parse(result.saved.tomekAnalysis).analysis, videoAnalysis);
   assert.match(result.post.content, /Analiza filmu Tomka/);
 });
 
-test('sentiment fallback retains Gemini retries and Tomek restarts with its primary model', async t => {
-  const result = await runIndex(t, { sentimentFailures: [new Error('503'), new Error('503')] });
+const hydrogen = 'gemini-4-hydrogen';
+const flash38 = 'gemini-3.8-flash';
+const flash36 = 'gemini-3.6-flash';
+const primaryKey = 'test-gemini';
+const backupKey = 'test-backup';
+const calls = generations => generations.map(({ model, apiKey }) => [model, apiKey]);
+const apiError = status => Object.assign(new Error('Provider error'), { status });
+
+test('Tomek uses 3.6 Flash when sentiment received a 503 from both preferred models', async t => {
+  const result = await runIndex(t, { sentimentFailures: [apiError(503), apiError(503)] });
   assert.deepEqual(result.errors, []);
-  assert.equal(result.saved.summary, sentiment.summary);
-  assert.deepEqual(result.sentimentGenerations.map(({ model }) => model), ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash']);
-  assert.equal(result.videoGenerations[0].model, 'test-primary-model');
-  assert.deepEqual(result.delays, []);
+  assert.deepEqual(calls(result.sentimentGenerations), [[hydrogen, primaryKey], [flash38, primaryKey], [flash36, primaryKey]]);
+  assert.deepEqual(calls(result.videoGenerations), [[flash36, primaryKey]]);
 });
 
-test('Tomek retries stay on Gemini without repeating sentiment', async t => {
-  const result = await runIndex(t, { videoFailures: [new Error('503'), new Error('503')] });
+test('a sentiment 503 on the Hydrogen backup key skips Hydrogen for Tomek', async t => {
+  const result = await runIndex(t, {
+    sentimentFailures: [apiError(429), apiError(503)],
+    videoFailures: [apiError(429), apiError(503), apiError(429)],
+  });
   assert.deepEqual(result.errors, []);
-  assert.equal(result.sentimentGenerations.length, 1);
-  assert.deepEqual(result.videoGenerations.map(({ model }) => model), ['test-primary-model', 'test-primary-model', 'test-fallback-model']);
-  assert.equal(JSON.parse(result.saved.tomekAnalysis).analysis, videoAnalysis);
-  assert.deepEqual(result.delays, [5000, 5000]);
+  assert.deepEqual(calls(result.videoGenerations), [
+    [flash38, primaryKey], [flash38, backupKey], [flash36, primaryKey], [flash36, backupKey],
+  ]);
 });
 
-test('exhausted Gemini video analysis still publishes and saves the Gemini index', async t => {
-  const result = await runIndex(t, { videoFailures: Array.from({ length: 3 }, () => new Error('503 UNAVAILABLE')) });
+test('a Hydrogen quota error leaves Hydrogen eligible when only 3.8 Flash returns 503', async t => {
+  const result = await runIndex(t, {
+    sentimentFailures: [apiError(429), apiError(429), apiError(503)],
+    videoFailures: [apiError(429), apiError(503)],
+  });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(calls(result.videoGenerations), [[hydrogen, primaryKey], [hydrogen, backupKey], [flash36, primaryKey]]);
+});
+
+test('Tomek uses each eligible model once when the key values match', async t => {
+  const result = await runIndex(t, { backupKey: primaryKey, videoFailures: [apiError(429)] });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(calls(result.videoGenerations), [[hydrogen, primaryKey], [flash38, primaryKey]]);
+});
+
+test('exhausting four Tomek attempts still publishes the daily index', async t => {
+  const result = await runIndex(t, { videoFailures: Array.from({ length: 4 }, () => apiError(503)) });
   assert.equal(result.saved.summary, sentiment.summary);
   assert.equal(result.saved.tomekAnalysis, null);
   assert.equal(result.sentimentGenerations.length, 1);
-  assert.equal(result.videoGenerations.length, 3);
+  assert.deepEqual(calls(result.videoGenerations), [
+    [hydrogen, primaryKey], [hydrogen, backupKey], [flash38, primaryKey], [flash38, backupKey],
+  ]);
   assert.equal(result.errors.length, 1);
   assert.match(result.errors[0], /Failed to fetch\/analyze Tomek video/);
   assert.doesNotMatch(result.post.content, /Tomkowe Kreski/);
