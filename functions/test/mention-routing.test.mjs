@@ -113,7 +113,9 @@ async function runMentions(t, {
       }
       if (url === 'https://www.sec.gov/files/company_tickers.json') return Response.json({ 0: { ticker: 'OTHER', cik_str: 123 } });
       if (url.startsWith('https://finnhub.io/')) return Response.json({ earningsCalendar: [] });
-      if (url.startsWith('https://fc.yahoo.com') || url.includes('/test/getcrumb')) return new Response(null, { status: 503 });
+      if (url === 'https://fc.yahoo.com' || url === 'https://query2.finance.yahoo.com/v1/test/getcrumb') {
+        return new Response(null, { status: 503 });
+      }
       if (url === 'https://wykop.pl/api/v3/entries/survey') return Response.json({ data: { survey_id: 'survey' } });
       if (url === 'https://wykop.pl/api/v3/entries') return Response.json({ data: { id: 1234 } });
     }
