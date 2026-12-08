@@ -24,7 +24,7 @@ function quarterColumn(rows, releaseDate) {
   const dates = [];
   for (const cell of headers) {
     if (/^(?:%?\s*change|y\/y|%)$/i.test(cell.text)) continue;
-    const text = cell.text.replace(/(?:\s*(?:\([\da-z]+\)|\[[\da-z]+\]|[⁰¹²³⁴⁵⁶⁷⁸⁹*†‡]+))+$/i, '').trim();
+    const text = cell.text.replace(/(?:\([\da-z]{1,4}\)|\[[\da-z]{1,4}\]|[⁰¹²³⁴⁵⁶⁷⁸⁹*†‡]{1,4})$/i, '').trim();
     const dateText = /^20\d\d$/.test(text) ? `${quarter.text.replace(/^.*?ended\s*/i, '')} ${text}` : text;
     const parts = /^(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(20\d\d)$/i.exec(dateText.trim());
     // Every labelled period must be identifiable before comparing dates.
