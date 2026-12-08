@@ -1,7 +1,7 @@
 import * as sdk from 'node-appwrite';
 import { GoogleGenAI } from '@google/genai';
 import { fetchEarnings, formatEarningsLine } from './earnings.js';
-import { earningsData, publishEarnings, readEarnings, saveEarnings } from './earnings-publishing.js';
+import { earningsData, earningsResultsHeading, publishEarnings, readEarnings, saveEarnings } from './earnings-publishing.js';
 import { backfillPublishedEarnings } from './earnings-backfill.js';
 import { parseRepliesResponse } from './ai-response.js';
 import {
@@ -889,8 +889,7 @@ Wszystkie wyniki z ostatnich 90 dni dostępne [na stronie](https://wykop-index.a
       // --- EVENING RESULTS (after 16:30 ET) ---
       if (isAfterClose && currentDoc && !currentDoc.posted) {
         const { rows, publication } = readEarnings(currentDoc);
-        const formattedDate = todayET.split('-').reverse().join('.');
-        const heading = `Wyniki kwartalne - ${formattedDate}`;
+        const heading = earningsResultsHeading(todayET);
         if (publication.results?.requestId) {
           await publishEarnings({ ...publicationOptions, record: currentDoc, rows, kind: 'results', heading });
         } else {
@@ -984,7 +983,7 @@ ${gaapNote}${lines.join('\n\n')}
       if (halfHourCheck && Date.now() < mentionGenerationDeadline + 15_000) {
         const previousDate = new Date(Date.parse(todayET) - 24 * 60 * 60_000).toISOString().slice(0, 10);
         await backfillPublishedEarnings({
-          tablesDB, location: earningsLocation, listRecent,
+          tablesDB, location: earningsLocation, listRecent, token: wykopToken,
           today: todayET, yesterday: isPreviewTime || nowUTC.getUTCHours() < 9 ? previousDate : null,
           now: nowUTC.getTime(), log,
         });

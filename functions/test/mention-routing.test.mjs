@@ -39,7 +39,10 @@ async function runMentions(t, {
           const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
           return [run.doc, run.previousDoc].find(row => row?.$id === rowId);
         }
-        async createTransaction() { return { $id: 'test-transaction' }; }
+        async createTransaction({ ttl }) {
+          if (ttl < 60 || ttl > 3600) throw new Error('Invalid Appwrite transaction TTL');
+          return { $id: 'test-transaction' };
+        }
         async updateRow({ rowId, data, transactionId }) {
           assertTransaction(transactionId);
           const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
@@ -360,4 +363,43 @@ test('backfill defers when the five-minute function has little time left', async
   });
   assert.ok(requests.every(r => new URL(r.url).hostname === 'wykop.pl'));
   assert.equal(JSON.parse(previousDoc.earnings)[0].epsActual, undefined);
+});
+
+test('the next morning can acknowledge a previous-day Wykop post without publishing it again', async t => {
+  const doc = { $id: '2026-11-25', posted: false, earnings: JSON.stringify([
+    { symbol: 'MSFT', date: '2026-11-25', publication: { preview: { entryId: '5678' } } },
+  ]) };
+  const previousDoc = { $id: '2026-11-24', posted: false, earnings: JSON.stringify([
+    { symbol: 'DELL', date: '2026-11-24', publication: { results: { requestId: 'pending' } } },
+  ]) };
+  const { requests } = await runMentions(t, { idle: true, earningsRun: {
+    now: '2026-11-25T09:00:00Z', doc, previousDoc,
+    profileEntries: [{ id: 1234, content: '<p><strong>Wyniki kwartalne - 24.11.2026</strong>' }],
+  } });
+  assert.equal(requests.filter(r => r.method === 'POST' && new URL(r.url).pathname.startsWith('/api/v3/entries')).length, 0);
+  assert.equal(previousDoc.posted, true);
+  assert.deepEqual(JSON.parse(previousDoc.earnings)[0].publication.results, { entryId: '1234' });
+});
+
+test('late data lookups rotate past unresolved companies while keeping the original roster order', async t => {
+  const doc = { $id: '2026-11-25', posted: false, earnings: JSON.stringify([
+    { symbol: 'MSFT', date: '2026-11-25', publication: { preview: { entryId: '5678' } } },
+  ]) };
+  const rows = Array.from({ length: 10 }, (_, i) => ({ symbol: `T${i}`, date: '2026-11-24' }));
+  rows[0].publication = { backfillCursor: 8, results: { entryId: '1234' } };
+  rows[9].epsActual = 1;
+  rows[9].revenueActual = 1_000_000_000;
+  const previousDoc = { $id: '2026-11-24', posted: true, earnings: JSON.stringify(rows) };
+  const { requests } = await runMentions(t, { idle: true, earningsRun: {
+    now: '2026-11-25T09:30:00Z', doc, previousDoc,
+    finnhub: [{ symbol: 'T8', date: '2026-11-24', epsActual: 2.5, revenueActual: 8_000_000_000 }],
+  } });
+  const lookups = requests.map(r => new URL(r.url)).filter(url => url.hostname === 'finnhub.io');
+  assert.deepEqual(lookups.map(url => url.searchParams.get('symbol')), ['T8', 'T0']);
+  const saved = JSON.parse(previousDoc.earnings);
+  assert.deepEqual(saved.map(row => row.symbol), rows.map(row => row.symbol));
+  assert.equal(saved[8].epsActual, 2.5);
+  assert.equal(saved[0].publication.backfillCursor, 1);
+  assert.deepEqual(saved[9], rows[9]);
+  assert.equal(requests.filter(r => r.method === 'POST' && new URL(r.url).pathname.startsWith('/api/v3/entries')).length, 0);
 });

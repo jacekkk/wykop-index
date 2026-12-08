@@ -71,7 +71,10 @@ test('a publisher with a stale Appwrite snapshot cannot submit another Wykop ent
   const record = { $id: date, earnings: JSON.stringify(rows), posted: false };
   const calls = [];
   const tablesDB = {
-    async createTransaction() { return { $id: 'tx' }; },
+    async createTransaction({ ttl }) {
+      assert.equal(ttl, 60);
+      return { $id: 'tx' };
+    },
     async updateRow({ transactionId }) { assert.equal(transactionId, 'tx'); },
     async getRow() { return { ...record, posted: true }; },
     async updateTransaction({ rollback }) { calls.push(rollback); },
@@ -81,4 +84,26 @@ test('a publisher with a stale Appwrite snapshot cannot submit another Wykop ent
     token: 'test', log() {}, fetchImpl: () => assert.fail('stale publication sent a request'),
   }), /Earnings record changed/);
   assert.deepEqual(calls, [true]);
+});
+
+test('a footnoted latest quarter outranks the earlier comparison period', () => {
+  const release = html
+    .replace('Three Months Ended October 31,', 'Three Months Ended')
+    .replace('<td>2025</td><td>2026</td>', '<td>August 31, 2026</td><td>Nov. 30, 2026 (1)</td>');
+  assert.deepEqual(parseEarningsRelease(release, '2026-12-08'), { epsActual: -1.25, revenueActual: 15000 });
+  for (const current of ['', 'current fiscal quarter', 'November 31, 2026']) {
+    assert.deepEqual(
+      parseEarningsRelease(release.replace('Nov. 30, 2026 (1)', current), '2026-12-08'),
+      { epsActual: null, revenueActual: null },
+    );
+  }
+});
+
+test('the SEC parser rejects foreign units before figures enter the dollar display', () => {
+  for (const unit of ['in millions of Japanese yen', 'in CHF thousands', 'in thousands Malaysian ringgit']) {
+    assert.deepEqual(parseEarningsRelease(html.replace('in thousands', unit), date),
+      { epsActual: null, revenueActual: null });
+  }
+  assert.deepEqual(parseEarningsRelease(html.replace('in thousands', 'in thousands of U.S. dollars'), date),
+    { epsActual: -1.25, revenueActual: 15000 });
 });

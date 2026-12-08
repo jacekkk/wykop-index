@@ -18,7 +18,7 @@ export function earningsData(rows, publication) {
 export async function saveEarnings(tablesDB, location, record, data, signal) {
   const row = { ...location, rowId: record.$id };
   signal?.throwIfAborted();
-  const { $id: transactionId } = await tablesDB.createTransaction({ ttl: 30 });
+  const { $id: transactionId } = await tablesDB.createTransaction({ ttl: 60 });
   let committed = false;
   try {
     signal?.throwIfAborted();
@@ -42,6 +42,24 @@ export async function saveEarnings(tablesDB, location, record, data, signal) {
   }
 }
 
+export function earningsResultsHeading(date) {
+  return `Wyniki kwartalne - ${date.split('-').reverse().join('.')}`;
+}
+
+export async function findPublishedEntry(heading, { token, signal, fetchImpl = fetch }) {
+  const timeout = AbortSignal.timeout(5000);
+  const response = await fetchImpl(profileEntriesUrl, {
+    headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if (!response.ok) throw new Error(`Wykop earnings reconciliation failed (HTTP ${response.status})`);
+  const { data } = await response.json();
+  if (!Array.isArray(data)) throw new Error('Wykop returned an invalid entries list');
+  const entry = data.find(item => item?.id && typeof item.content === 'string' &&
+    item.content.replace(/^(?:\s|\*\*|<p>|<strong>)+/i, '').startsWith(heading));
+  return entry ? String(entry.id) : null;
+}
+
 export async function publishEarnings({
   tablesDB, location, record, rows, kind, heading, getBody, token, log,
   checkExisting = false, fetchImpl = fetch,
@@ -61,16 +79,10 @@ export async function publishEarnings({
 
   const pending = publication[kind]?.requestId;
   if (pending || checkExisting) {
-    const response = await fetchImpl(profileEntriesUrl, { headers, signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error(`Wykop earnings reconciliation failed (HTTP ${response.status})`);
-    const { data } = await response.json();
-    if (!Array.isArray(data)) throw new Error('Wykop returned an invalid entries list');
-    const existing = data.find(entry => entry?.id &&
-      typeof entry.content === 'string' &&
-      entry.content.replace(/^(?:\s|\*\*|<p>|<strong>)+/i, '').startsWith(heading));
-    if (existing) {
-      await acknowledge(record, existing.id);
-      log(`Recovered Wykop ${kind} entry ID ${existing.id}`);
+    const entryId = await findPublishedEntry(heading, { token, fetchImpl });
+    if (entryId) {
+      await acknowledge(record, entryId);
+      log(`Recovered Wykop ${kind} entry ID ${entryId}`);
       return;
     }
     if (pending) {
