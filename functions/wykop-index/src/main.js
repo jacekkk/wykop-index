@@ -522,105 +522,52 @@ Jeżeli chciałbyś wesprzeć autora, możesz to zrobić tutaj: [buycoffee.to/ja
 
 #gielda #wykopindex #krachsmieciuchindex`;
 
-      // Image upload
-      let photoKey = null;
-      try {
-        const fileId = imageId || 'wykopindex_v2';
-        
-        if (imageId) {
-          log(`Using image ${fileId} in Wykop post`);
-        } else {
-          log(`No imageId found, using the default image: ${fileId}`);
-        }
-
-        const imageUrl = `${process.env.BUCKET_URL}/files/${fileId}/view?project=wykopindex`;
-        log(`Uploading image to Wykop from URL: ${imageUrl}`);
-
-        const uploadResponse = await fetch('https://wykop.pl/api/v3/media/photos?type=comments', {
-          method: 'POST',
-          headers: {
-            'accept': 'application/json',
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${wykopToken}`
-          },
-          body: JSON.stringify({
-            data: {
-              url: imageUrl
-            }
-          })
-        });
-
-        if (uploadResponse.ok) {
-          const uploadResult = await uploadResponse.json();
-          photoKey = uploadResult.data.key;
-          log("Image uploaded successfully");
-        } else {
-          const errorText = await uploadResponse.text();
-          error(`Failed to upload image: ${uploadResponse.status} ${errorText}`);
-          log("Continuing without image");
-        }
-      } catch (imageError) {
-        error(`Error uploading image: ${imageError.message}`);
-        log("Continuing without image");
-      }
-
-      // Embedded video upload based on sentiment
-      let embedKey = null;
-
-      const embedVideoUrl = sentimentValue > 60 ? pickRandomUrl(process.env.BULLISH_VIDEO_URLS) : sentimentValue < 40 ? pickRandomUrl(process.env.BEARISH_VIDEO_URLS) : null;
-
-      if (embedVideoUrl) {
+      const uploadPhoto = async (url, label, expectedMimeType) => {
         try {
-          log(`Uploading embedded video to Wykop from URL: ${embedVideoUrl}`);
-          
-          const embedResponse = await fetch('https://wykop.pl/api/v3/media/embed', {
+          const response = await fetch('https://wykop.pl/api/v3/media/photos?type=comments', {
             method: 'POST',
+            signal: AbortSignal.timeout(15_000),
             headers: {
               'accept': 'application/json',
               'Content-Type': 'application/json',
               'Authorization': `Bearer ${wykopToken}`
             },
-            body: JSON.stringify({
-              data: {
-                url: embedVideoUrl,
-                age_category: 'all',
-                accept_media_embed_claim: true,
-                commercial: false
-              }
-            })
+            body: JSON.stringify({ data: { url } })
           });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-          if (embedResponse.ok) {
-            const embedResult = await embedResponse.json();
-            embedKey = embedResult.data.key;
-            log("Embedded video uploaded successfully");
-          } else {
-            const errorText = await embedResponse.text();
-            error(`Failed to upload embedded video: ${embedResponse.status} ${errorText}`);
-            log("Continuing without embedded video");
+          const { data } = await response.json();
+          if (typeof data?.key !== 'string' || !data.key.trim()) throw new Error('Missing photo key');
+          if (expectedMimeType && data.mime_type !== expectedMimeType) {
+            throw new Error(`Expected ${expectedMimeType}, received ${data.mime_type ?? 'no media type'}`);
           }
-        } catch (embedError) {
-          error(`Error uploading embedded video: ${embedError.message}`);
-          log("Continuing without embedded video");
+          log(`Uploaded ${label} to Wykop`);
+          return data.key;
+        } catch (uploadError) {
+          error(`Failed to upload ${label} to Wykop: ${uploadError.message}`);
+          return null;
         }
-      }
+      };
+
+      const fileId = imageId || 'wykopindex_v2';
+      const imageUrl = `${process.env.BUCKET_URL}/files/${fileId}/view?project=wykopindex`;
+      const indicatorKey = await uploadPhoto(imageUrl, `indicator image ${fileId}`);
+
+      const gifUrls = sentimentValue > 60 ? process.env.BULLISH_VIDEO_URLS
+        : sentimentValue < 40 ? process.env.BEARISH_VIDEO_URLS : null;
+      const gifUrl = pickRandomUrl(gifUrls);
+      const gifKey = gifUrl ? await uploadPhoto(gifUrl, 'sentiment GIF', 'image/gif') : null;
+      const photos = [indicatorKey, gifKey].filter(Boolean);
 
       log("Posting to Wykop");
 
       const postData = {
         content: postContent,
-        adult: false
+        adult: false,
+        ...(photos.length > 0 && { photos })
       };
 
-      if (photoKey) {
-        postData.photo = photoKey;
-      }
-
-      if (embedKey) {
-        postData.embed = embedKey;
-      }
-
-      const postResponse = await fetch('https://wykop.pl/api/v3/entries', {
+      const postResponse = await fetch('https://wykop.pl/api/v3/entries-threads', {
         method: 'POST',
         headers: {
           'accept': 'application/json',
