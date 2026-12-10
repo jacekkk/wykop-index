@@ -1,14 +1,18 @@
 import { cleanJsonResponse } from './utils.js';
 
-const fields = ['postId', 'username', 'url', 'post', 'reply'];
-
-export function parseRepliesResponse(text) {
+export function parseRepliesResponse(text, notificationsById) {
   const replies = cleanJsonResponse(text);
   if (!Array.isArray(replies)) throw new Error('Mentions response should be an array.');
+  const seen = new Set();
   for (const [index, reply] of replies.entries()) {
-    if (!reply || typeof reply !== 'object' || Array.isArray(reply) || fields.some(field => !(field in reply))) {
+    if (typeof reply?.notificationId !== 'string' || typeof reply.post !== 'string' ||
+        typeof reply.reply !== 'string' || !reply.reply.trim()) {
       throw new Error(`Mentions response item ${index} is missing required fields.`);
     }
+    if (!notificationsById.has(reply.notificationId) || seen.has(reply.notificationId)) {
+      throw new Error(`Mentions response item ${index} references an unknown or duplicate notification.`);
+    }
+    seen.add(reply.notificationId);
   }
   return replies;
 }

@@ -10,41 +10,27 @@ const sentiment = {
   mostDiscussed: [{ asset: 'XTB', reasoning: 'Dyskusja o wynikach.', url: 'https://wykop.pl/wpis/123' }],
   topQuotes: [{ username: 'user', sentiment: 'BEARISH', quote: 'Dokladny cytat.', url: 'https://wykop.pl/wpis/123' }],
 };
-const replies = [{ postId: '123', username: 'user', url: 'https://wykop.pl/wpis/123', post: 'Pytanie', reply: 'Odpowiedz.' }];
+const replies = [{ notificationId: 'known-id', post: 'Pytanie', reply: 'Odpowiedz.' }];
 test('sentiment validation rejects missing nested fields before database or posting work', () => {
   assert.throws(() => parseSentimentResponse(JSON.stringify({ ...sentiment, topQuotes: [{ username: 'user' }] })), /Invalid sentiment/);
   assert.throws(() => parseSentimentResponse('null'), /must be an object/);
 });
 
 test('Gemini replies keep the flat array contract, including no replies', () => {
-  assert.deepEqual(parseRepliesResponse(JSON.stringify(replies)), replies);
-  assert.deepEqual(parseRepliesResponse('[]'), []);
-  assert.throws(() => parseRepliesResponse('{"replies":[]}'), /should be an array/);
-  assert.throws(() => parseRepliesResponse('[null]'), /required fields/);
+  const notifications = new Map([['known-id', {}]]);
+  assert.deepEqual(parseRepliesResponse(JSON.stringify(replies), notifications), replies);
+  assert.deepEqual(parseRepliesResponse('[]', notifications), []);
+  assert.throws(() => parseRepliesResponse('{"replies":[]}', notifications), /should be an array/);
+  assert.throws(() => parseRepliesResponse('[null]', notifications), /required fields/);
+  assert.throws(() => parseRepliesResponse(JSON.stringify([...replies, ...replies]), notifications), /duplicate notification/);
 });
 
 test('Gemini replies still pass through the current-price guard', () => {
-  const notifications = [{ post: { id: '123' }, replyToUsername: 'user', questionToAnswer: 'Jaka jest aktualna cena XTB?', currentQuote: null }];
-  const result = parseRepliesResponse(JSON.stringify([{ ...replies[0], reply: 'Cena to 999 PLN.' }]));
-  const guarded = applyCurrentQuoteGuard(result, notifications);
-  assert.ok(!guarded[0].reply.includes('999'));
-  assert.match(guarded[0].reply, /Nie udało mi się zweryfikować/);
-});
-
-test('the price guard uses the correct mention when multiple users ask in one thread', () => {
-  const common = { post: { id: '123' }, searchResultsRetrievedAt: '2026-12-03T19:10:00Z' };
-  const quote = { price: 100, symbol: 'XTB.WA', observedAt: '2026-12-03T19:09:00Z', currency: 'PLN' };
-  const notifications = [
-    { ...common, replyToUsername: 'first', questionToAnswer: 'Jaka jest aktualna cena XTB?', currentQuote: quote },
-    { ...common, replyToUsername: 'second', questionToAnswer: 'Jaka jest aktualna cena Orlenu?', currentQuote: null },
-    { ...common, replyToUsername: 'third', questionToAnswer: 'Co myślisz o wynikach?' },
-  ];
-  const result = applyCurrentQuoteGuard([
-    { postId: '123', username: 'second', reply: 'Cena to 999 PLN.' },
-    { postId: '123', username: 'third', reply: 'Spółka poprawiła marże.' },
-  ], notifications);
-  assert.match(result[0].reply, /Nie udało mi się zweryfikować/);
-  assert.equal(result[1].reply, 'Spółka poprawiła marże.');
+  const reply = { ...replies[0], reply: 'Cena to 999 PLN.' };
+  const notification = { questionToAnswer: 'Jaka jest aktualna cena XTB?', currentQuote: null };
+  const guarded = applyCurrentQuoteGuard(reply, notification);
+  assert.match(guarded.reply, /Nie udało mi się zweryfikować/);
+  assert.equal(applyCurrentQuoteGuard(reply, { questionToAnswer: 'Co myślisz o wynikach?' }), reply);
 });
 
 function runSentiment(env, failures) {

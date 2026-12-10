@@ -5,11 +5,25 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+const mentionComment = {
+  id: 789, content: '@KrachSmieciuchIndex co sadzisz o wynikach?', author: { username: 'user' },
+};
+const mentionNotification = {
+  id: 'notification-1', type: 'new_comment_in_entry', read: 0, created_at: '2026-11-18 13:00:00',
+  entry: {
+    id: 123, tags: ['gielda'], content: 'Dyskusja o wynikach.',
+    author: { username: 'author' }, votes: { up: 2 }, created_at: '2026-11-18 12:30:00',
+  },
+  comment: { id: mentionComment.id },
+};
+const threadUrl = 'https://wykop.pl/api/v3/entries-threads/123/comments';
+
 // Run the real entrypoint with isolated SDK stubs and an allowlisted fetch mock.
 // Every request, including Wykop writes, stays inside this test process.
 async function runMentions(t, {
   comments = [], failures = [], idle = false, noBackupKey = false,
   earningsRun, useModelOverrides = false, searchFails = false, elapsedOnFailure = 0,
+  notifications = [mentionNotification], replies = [], commentPostStatus = 201,
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -30,8 +44,12 @@ async function runMentions(t, {
           if (tableId === 'sentiment' && run?.elapsedBeforeEarnings) advanceClock(run.elapsedBeforeEarnings);
           return { rows: tableId === 'earnings' ? [run?.doc, run?.previousDoc].filter(Boolean) : [] };
         }
-        async createRow({ rowId, data }) {
-          const run = globalThis[Symbol.for('wykop.mention-test')].earningsRun;
+        async createRow({ tableId, rowId, data }) {
+          const { earningsRun: run, replyRows } = globalThis[Symbol.for('wykop.mention-test')];
+          if (tableId === 'replies') {
+            replyRows.push(data);
+            return { $id: rowId };
+          }
           run.doc = { $id: rowId, ...data };
           return run.doc;
         }
@@ -65,6 +83,7 @@ async function runMentions(t, {
       function assertTransaction(transactionId) {
         if (transactionId !== 'test-transaction') throw new Error('Missing mock transaction');
       }
+      export const ID = { unique: () => 'test-reply-row' };
       export const Query = { orderDesc() {}, limit() {}, greaterThanEqual() {} };
     `,
     '@google/genai': `
@@ -100,7 +119,7 @@ async function runMentions(t, {
   });
   // Avoid time-dependent earnings paths and keep notification freshness deterministic.
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse(earningsRun?.now ?? '2026-11-18T12:00:00Z') });
-  const requests = [], generations = [], logs = [], errors = [];
+  const requests = [], generations = [], logs = [], errors = [], replyRows = [];
   const delays = [];
   t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
     delays.push(delay);
@@ -110,6 +129,7 @@ async function runMentions(t, {
   const stateKey = Symbol.for('wykop.mention-test');
   globalThis[stateKey] = {
     earningsRun,
+    replyRows,
     advanceClock: milliseconds => t.mock.timers.setTime(Date.now() + milliseconds),
     generate(apiKey, request) {
       generations.push({ apiKey, ...request });
@@ -118,19 +138,11 @@ async function runMentions(t, {
         t.mock.timers.setTime(Date.now() + elapsedOnFailure);
         throw failure;
       }
-      return { text: '[]' };
+      return { text: JSON.stringify(replies) };
     },
   };
   t.after(() => { delete globalThis[stateKey]; });
 
-  const notification = {
-    id: 'notification-1', type: 'new_comment_in_entry', read: 0, created_at: '2026-11-18 13:00:00',
-    entry: {
-      id: 123, tags: ['gielda'], content: 'Dyskusja o wynikach.',
-      author: { username: 'author' }, votes: { up: 2 }, created_at: '2026-11-18 12:30:00',
-    },
-    comment: { content: '@KrachSmieciuchIndex co sadzisz o wynikach?', author: { username: 'user' } },
-  };
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
     if (earningsRun) {
@@ -156,15 +168,19 @@ async function runMentions(t, {
       }
     }
     if (url === 'https://wykop.pl/api/v3/refresh-token') return Response.json({ data: { token: 'test-token' } });
-    if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : [notification] });
+    if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : notifications });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=2') return Response.json({ data: [] });
-    if (url === 'https://wykop.pl/api/v3/entries/123/comments?page=1&limit=50') return Response.json({ data: comments });
+    if (url === `${threadUrl}?limit=25&expanded=true`) return Response.json({ data: { items: comments } });
+    if (url === `${threadUrl}/${mentionComment.id}?comments_limit=0`) return Response.json({ data: mentionComment });
+    if (options.method === 'POST' && url.startsWith(threadUrl)) {
+      return Response.json({ data: { id: 900 } }, { status: commentPostStatus });
+    }
     if (url === 'https://api.tavily.com/search') {
       if (searchFails) return new Response(null, { status: 503 });
       return Response.json({ results: [{ title: 'Wyniki', url: 'https://example.com/results', content: 'Dane z raportu.' }] });
     }
     if (url === 'https://example.com/chart.png') return new Response('test image bytes', { headers: { 'Content-Type': 'image/png' } });
-    if (url === 'https://wykop.pl/api/v3/notifications/entries/notification-1' && options.method === 'PUT') return Response.json({});
+    if (options.method === 'PUT' && url.startsWith('https://wykop.pl/api/v3/notifications/entries/')) return Response.json({});
     assert.fail(`Unexpected request: ${options.method || 'GET'} ${url}`);
   });
   const { default: main } = await import(pathToFileURL(join(dir, 'main.js')).href);
@@ -173,9 +189,10 @@ async function runMentions(t, {
     res: { empty: () => ({ status: 204 }), json: (body, status) => ({ body, status }) },
     log: message => logs.push(message), error: message => errors.push(message),
   });
-  if (result.status === 204 && !earningsRun?.expectError) assert.deepEqual(errors, []);
+  if (result.status === 204 && commentPostStatus === 201 && !earningsRun?.expectError) assert.deepEqual(errors, []);
   assert.ok(requests.every(request => !request.url.startsWith('https://openrouter.ai/')));
-  return { generations, requests, delays, logs, result, errors };
+  const wykopPosts = requests.filter(({ url, method }) => url.startsWith('https://wykop.pl/api/v3/entries') && method === 'POST');
+  return { generations, requests, delays, logs, result, errors, replyRows, wykopPosts };
 }
 
 test('text-only mentions use Gemini even with OpenRouter explicitly configured', async t => {
@@ -192,9 +209,11 @@ test('text-only mentions use Gemini even with OpenRouter explicitly configured',
 
 test('Gemini receives images and YouTube embeds from other comments in the same thread', async t => {
   const { generations, requests, result } = await runMentions(t, { failures: [apiError(503)], comments: [{
-    id: 456, author: { username: 'another-user' }, content: 'Zalaczniki do dyskusji.',
-    votes: { up: 1 }, created_at: '2026-11-18 12:45:00',
-    media: { photo: { url: 'https://example.com/chart.png' }, embed: { url: 'https://www.youtube.com/watch?v=test-video' } },
+    id: 455, author: { username: 'another-user' }, content: 'Dyskusja.',
+    comments: { items: [mentionComment, {
+      id: 456, author: { username: 'another-user' }, content: 'Zalaczniki do dyskusji.',
+      media: { photos: [{ url: 'https://example.com/chart.png' }], embed: { url: 'https://www.youtube.com/watch?v=test-video' } },
+    }] },
   }] });
   assert.equal(result.status, 204);
   assert.deepEqual(generations.map(({ model }) => model), ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
@@ -204,6 +223,68 @@ test('Gemini receives images and YouTube embeds from other comments in the same 
     inlineData: { mimeType: 'image/png', data: Buffer.from('test image bytes').toString('base64') },
   });
   assert.deepEqual(generations[0].contents[1], { fileData: { fileUri: 'https://www.youtube.com/watch?v=test-video' } });
+});
+
+test('comment mentions by the same user reply to their exact comments in the thread', async t => {
+  const secondComment = { ...mentionComment, id: 790, content: 'A co z marżami?' };
+  const parentComment = { id: 700, content: 'Kontekst wątku.', comments: { items: [secondComment] } };
+  const { requests, replyRows, result, wykopPosts } = await runMentions(t, {
+    comments: [parentComment],
+    notifications: [mentionNotification, {
+      ...mentionNotification, id: 'notification-2', comment: { id: 790 }, parent_comment: { id: 700 },
+    }],
+    replies: [
+      { notificationId: 'notification-2', post: 'Marże?', reply: 'Marże wzrosły.', postId: '999', username: 'wrong-user' },
+      { notificationId: 'notification-1', post: 'Wyniki?', reply: 'Wyniki były dobre.' },
+    ],
+  });
+  assert.equal(result.status, 204);
+  assert.deepEqual(wykopPosts.map(({ url, body }) => [url, JSON.parse(body).data.content]), [
+    [`${threadUrl}/790/comments`, '@user Marże wzrosły.'],
+    [`${threadUrl}/789/comments`, '@user Wyniki były dobre.'],
+  ]);
+  assert.ok(requests.some(({ url }) => url === `${threadUrl}/789?comments_limit=0`));
+  assert.deepEqual(replyRows.map(row => row.postUrl), [
+    'https://wykop.pl/wpis/123/komentarz/790', 'https://wykop.pl/wpis/123/komentarz/789',
+  ]);
+});
+
+test('a mention in the entry itself receives a top-level comment', async t => {
+  const { replyRows, wykopPosts } = await runMentions(t, {
+    notifications: [{ ...mentionNotification, type: 'new_entry', comment: undefined }],
+    replies: [{ notificationId: 'notification-1', post: 'Wyniki?', reply: 'Wyniki były dobre.' }],
+  });
+  assert.deepEqual(wykopPosts.map(({ url }) => url), [threadUrl]);
+  assert.equal(replyRows[0].postUrl, 'https://wykop.pl/wpis/123');
+});
+
+test('an unknown model notification ID is rejected before publishing or acknowledging it', async t => {
+  const { requests, replyRows, result, wykopPosts } = await runMentions(t, {
+    replies: [{ notificationId: 'unknown-id', post: 'Wyniki?', reply: 'Wyniki były dobre.' }],
+  });
+  assert.equal(result.status, 500);
+  assert.equal(replyRows.length, 0);
+  assert.deepEqual(wykopPosts, []);
+  assert.ok(!requests.some(({ method }) => method === 'PUT'));
+});
+
+test('a rejected threaded reply does not fall back to a top-level comment', async t => {
+  const { replyRows, errors, wykopPosts } = await runMentions(t, {
+    commentPostStatus: 404,
+    replies: [{ notificationId: 'notification-1', post: 'Wyniki?', reply: 'Wyniki były dobre.' }],
+  });
+  assert.deepEqual(wykopPosts.map(({ url }) => url), [`${threadUrl}/789/comments`]);
+  assert.equal(replyRows.length, 0);
+  assert.match(errors[0], /Failed to post to Wykop: 404/);
+});
+
+test('a comment notification with no comment ID is skipped without being acknowledged', async t => {
+  const { generations, requests, wykopPosts } = await runMentions(t, {
+    notifications: [{ ...mentionNotification, comment: undefined }],
+  });
+  assert.deepEqual(generations, []);
+  assert.deepEqual(wykopPosts, []);
+  assert.ok(!requests.some(({ method }) => method === 'PUT'));
 });
 
 const apiError = status => Object.assign(new Error('Provider failure'), { status });

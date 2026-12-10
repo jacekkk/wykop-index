@@ -46,12 +46,12 @@ export const formatEps = (val) => val != null ? val.toFixed(2) : 'N/A';
  */
 export const parseComment = (comment, entryId) => ({
   id: comment.id,
-  url: `https://wykop.pl/wpis/${entryId}#${comment.id}`,
-  username: comment.author.username,
+  url: `https://wykop.pl/wpis/${entryId}/komentarz/${comment.id}`,
+  username: comment.author?.username,
   created_at: comment.created_at,
-  votes: comment.votes.up,
+  votes: comment.votes?.up,
   content: comment.content,
-  photo_url: comment.media?.photo?.url || null,
+  photo_url: comment.media?.photos?.[0]?.url || comment.media?.photo?.url || null,
   embed_url: comment.media?.embed?.url || null,
 });
 
@@ -113,17 +113,10 @@ export const parseYahooChartQuote = (ticker, quoteJson) => {
   };
 };
 
-export const applyCurrentQuoteGuard = (replies, notifications) => replies.map((reply) => {
-  const thread = notifications.filter(item => String(item.post.id) === String(reply.postId));
-  const candidates = thread.filter(item => item.replyToUsername === reply.username);
-  const notification = candidates.length === 1
-    ? candidates[0]
-    : candidates.find((item) => item.questionToAnswer?.trim() === reply.post?.trim());
+export const applyCurrentQuoteGuard = (reply, notification) => {
+  if (!isCurrentPriceQuestion(notification.questionToAnswer)) return reply;
 
-  if (!isCurrentPriceQuestion(notification?.questionToAnswer) &&
-      (notification || !thread.some((item) => isCurrentPriceQuestion(item.questionToAnswer)))) return reply;
-
-  const quote = notification?.currentQuote;
+  const quote = notification.currentQuote;
   if (!quote) {
     return {
       ...reply,
@@ -150,4 +143,4 @@ export const applyCurrentQuoteGuard = (replies, notifications) => replies.map((r
     ...reply,
     reply: `${quote.symbol}: ${formattedPrice} ${quote.currency} (${observationLabel} z ${observedAt}, Yahoo Finance).`,
   };
-});
+};
