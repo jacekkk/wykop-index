@@ -83,7 +83,9 @@ Reference: [Appwrite non-interactive CLI deployments](https://appwrite.io/docs/t
   and URL-context processing. Supported attachments elsewhere in the fetched
   thread are still included when the mentioning comment itself has no media.
   All mention replies remain dependent on Gemini availability.
-- Mention replies use the existing flat JSON-array contract and current-price guard.
+- Mention replies use a flat JSON array keyed by the Wykop notification ID.
+  The function uses the original notification for the current-price guard and
+  the reply destination. Comment mentions use the Wykop v3 thread reply endpoint.
   Idle polls make no Gemini request.
 
 ## Tests
