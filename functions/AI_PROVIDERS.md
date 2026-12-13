@@ -28,9 +28,57 @@ On `wykop-post`, `GEMINI_MODEL` and `GEMINI_FALLBACK_MODEL` override the mention
 `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite`. A 429 tries the same
 model with the distinct backup key when configured. A 503 advances to the
 next model. Each batch prepares attachments once and allows up to four
-model calls, each up to 45 seconds. Gemini generation has a deadline four
+answer attempts, each up to 45 seconds, plus the optional statistics step below. Gemini generation has a deadline four
 minutes after the function starts, leaving one minute of the configured
 Appwrite timeout for publication and bookkeeping.
+
+## Public statistics in mention replies
+
+Questions such as “Kiedy ostatnio indeks był poniżej 20?” and “Kto w listopadzie
+najczęściej wygrywał ranking komentarzy?” can use the bot's public archive.
+No MCP server, new secret, database migration or change to Appwrite permissions
+is required.
+
+| Gemini function | What the bot computes locally |
+| --- | --- |
+| `getSentimentHistory` | Last reading per Warsaw day, mean, range, latest 14 daily values and optional strict threshold count and last match |
+| `getSentimentExtremes` | Minimum and maximum over all recorded readings, including intraday updates |
+| `getUserStats` | One handle's days in first place for posts, comments, combined activity and all three together |
+| `getActivityLeaderboard` | Up to ten leaders in one of those categories, with a flag for ties at the cutoff |
+| `getTopicTrends` | Days an asset appeared among the three main topics, split by month |
+| `getEarningsHistory` | Up to eight dated reports for a ticker from posted results, with available EPS and revenue figures |
+
+Rankings include ties, count a user at most once per category per Warsaw day,
+and combine `vladi_putin` with `el_Vladi`. Only daily winners were recorded.
+The archive cannot establish a user's total annual comment count. Topic
+frequency measures discussion, not how bullish users were about a stock.
+A day without a usable ranking or topic list does not enter its denominator.
+
+### Access and cost
+
+- Only likely history questions trigger a separate Gemini function selection
+  step. This keyword filter can miss unusual phrasing. The planner sees up to
+  six questions (800 characters each), their authors, and today's date.
+  Thread content, search results and attachments only enter the answer step.
+- A typical matching batch uses one extra Gemini request. Planning allows two
+  attempts of up to ten seconds each, and skips attempts with less than 60
+  seconds of generation budget left. Reads share up to eight seconds. The
+  final generation reuses the facts across retries and retains URL Context,
+  attachments, the live-price guard and the original four-minute deadline.
+- The bot validates every function name, argument, question number and date
+  before reading. Limits are two calls per question, four per batch, and
+  366 inclusive days per table. Queries use a fixed endpoint, public project
+  header and projected fields on `sentiment` and `earnings`. There are no
+  credentials or redirects on these GETs. The existing privileged client
+  remains separate for the bot's regular publishing and bookkeeping.
+- Each table is read in pages of 100, capped at eight pages for sentiment
+  and four for earnings. If a complete result cannot be established within
+  those limits the bot discards partial data. The answer prompt instructs
+  Gemini to acknowledge missing evidence. It receives aggregates and selected
+  numeric fields. No raw rows, subscriber lists or tool errors are passed on.
+- Only matching entry and author pairs can receive a reply. The bot uses
+  the original notification for the destination, stored URL and question.
+  Ambiguous matches, duplicate replies, opt-outs and oversized replies are skipped.
 
 ## Deploy from GitHub
 
