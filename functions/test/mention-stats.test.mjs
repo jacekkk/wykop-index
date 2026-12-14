@@ -88,6 +88,16 @@ const question = () => ({ questionToAnswer: '@KrachSmieciuchIndex kto najczęśc
 
 test('malformed model calls never reach storage', async () => {
   const attempts = [
+    call('getQuoteHistory', { username: 'a,b' }), call('getQuoteHistory', { mood: 'constructor' }),
+    call('searchHistory', { term: '.*' }), call('searchHistory', { term: 'x'.repeat(61) }),
+    call('getTomekHistory', { term: 'https://example.org' }), call('getDailySummaries', { columns: ['*'] }),
+    call('getActivityTrends', { metric: 'subscribers' }),
+    call('compareMetrics', { operation: 'streak', metric: 'index', below: 5, above: 7 }),
+    call('compareMetrics', { operation: 'streak', metric: 'index', above: 101 }),
+    call('compareMetrics', { operation: 'periods', metric: 'posts', compareFrom: '2024-01-01', compareTo: dates.to }),
+    call('compareMetrics', { operation: 'periods', metric: 'posts', compareFrom: dates.to, compareTo: dates.from }),
+    call('compareMetrics', { operation: 'correlation', metric: 'users', otherMetric: 'users' }),
+    call('compareMetrics', { operation: 'correlation', metric: 'users', otherMetric: 'constructor' }),
     null, {}, call('constructor'), call('listRows'), call('getUserStats', { username: 'a,b' }),
     call('getActivityLeaderboard', { category: 'toString' }),
     call('getSentimentHistory', { table: 'subscribers' }),
@@ -130,10 +140,11 @@ test('a limited plan coalesces reads, isolates results by question and keeps raw
   });
   assert.equal(JSON.parse(planRequest.contents).length, 6);
   assert.deepEqual(queries, [[2, false, false], [1, true, false]]);
-  assert.equal(notifications[0].indexStats, undefined);
-  assert.equal(notifications[1].indexStats.length, 2);
-  assert.deepEqual(notifications[2].indexStats[0].facts, { symbol: 'DELL', reports: [] });
-  assert.deepEqual(notifications[3].indexStats, []);
+  assert.equal(JSON.parse(planRequest.contents)[0].text, 'Jak tam?');
+  assert.doesNotMatch(planRequest.contents, /ranking/);
+  assert.equal(notifications[0].indexStats.length, 2);
+  assert.deepEqual(notifications[1].indexStats[0].facts, { symbol: 'DELL', reports: [] });
+  assert.deepEqual(notifications[2].indexStats, []);
 });
 
 test('reply destinations and stored links are bound to real mentions, with no duplicate or extra pings', () => {

@@ -1,5 +1,6 @@
-// Only derived facts leave this module. Never return a row, topic description,
-// publication metadata or a string from an exception to the model.
+import { activityTrends, compareMetrics } from './archive-metrics.js';
+import { dailySummaries, handle, parse, quoteHistory, searchHistory, tomekHistory } from './archive-text.js';
+
 const warsaw = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Warsaw' });
 export const warsawDay = date => warsaw.format(date);
 
@@ -15,17 +16,6 @@ export function validDate(value) {
   if (typeof value !== 'string' || !/^20\d\d-\d\d-\d\d$/.test(value)) return false;
   const ms = Date.parse(value);
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
-}
-
-function parse(text) {
-  try { return JSON.parse(text); } catch { return null; }
-}
-
-function handle(value) {
-  if (typeof value !== 'string') return null;
-  const name = value.trim().replace(/^@/, '').toLowerCase();
-  if (!/^[a-z0-9_-]{1,40}$/.test(name)) return null;
-  return name === 'vladi_putin' ? 'el_vladi' : name;
 }
 
 function leaders(text) {
@@ -139,11 +129,19 @@ function earnings(rows, { symbol, from, to }) {
 export function summarize(name, args, rows) {
   if (name === 'getEarningsHistory') return earnings(rows, args);
   // Input is ordered by creation time. Keep the final snapshot for each Warsaw day.
+  const from = args.compareFrom && args.compareFrom < args.from ? args.compareFrom : args.from;
+  const to = args.compareTo && args.compareTo > args.to ? args.compareTo : args.to;
   const readings = rows.map(row => ({ ...row, date: warsawDay(new Date(row.$createdAt)) }))
-    .filter(row => row.date >= args.from && row.date <= args.to);
+    .filter(row => row.date >= from && row.date <= to);
   if (name === 'getSentimentExtremes') return sentiment(readings, args, true);
+  if (name === 'getTomekHistory') return tomekHistory(readings, args.term);
   const daily = [...new Map(readings.map(row => [row.date, row])).values()];
   switch (name) {
+    case 'getDailySummaries': return dailySummaries(daily);
+    case 'getQuoteHistory': return quoteHistory(daily, args);
+    case 'searchHistory': return searchHistory(daily, args.term);
+    case 'getActivityTrends': return activityTrends(daily, args.metric);
+    case 'compareMetrics': return compareMetrics(daily, args);
     case 'getSentimentHistory': return sentiment(daily, args, false);
     case 'getUserStats':
     case 'getActivityLeaderboard': return activity(daily, args);

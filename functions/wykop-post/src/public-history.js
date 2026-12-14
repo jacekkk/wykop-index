@@ -1,4 +1,5 @@
 import { Query } from 'node-appwrite';
+import { metrics } from './archive-metrics.js';
 import { activityColumns } from './mention-stats.js';
 
 // Use the same public access as the charts. Never attach the bot's API key,
@@ -17,6 +18,23 @@ export async function readPublicHistory(group, earnings, signal) {
         }
         for (const column of Object.values(activityColumns)) columns.add(column);
         break;
+      case 'getDailySummaries':
+        columns.add('summary');
+        columns.add('sentiment');
+        columns.add('mostDiscussed');
+        break;
+      case 'getQuoteHistory': columns.add('topQuotes'); break;
+      case 'getTomekHistory': columns.add('tomekAnalysis'); break;
+      case 'searchHistory':
+        columns.add('summary');
+        columns.add('mostDiscussed');
+        columns.add('tomekAnalysis');
+        break;
+      case 'getActivityTrends':
+      case 'compareMetrics':
+        columns.add(metrics[args.metric]);
+        if (args.otherMetric) columns.add(metrics[args.otherMetric]);
+        break;
       case 'getTopicTrends': columns.add('mostDiscussed'); break;
       case 'getEarningsHistory': columns.add('earnings'); columns.add('posted'); break;
       case 'getSentimentHistory':
@@ -26,8 +44,8 @@ export async function readPublicHistory(group, earnings, signal) {
   }
   // Pad both sides for Warsaw time and US earnings dates, then filter
   // precisely by the local date of the reading or the report itself.
-  const start = Math.min(...group.map(r => Date.parse(r.args.from)));
-  const end = Math.max(...group.map(r => Date.parse(r.args.to)));
+  const start = Math.min(...group.flatMap(({ args }) => [Date.parse(args.from), Date.parse(args.compareFrom ?? args.from)]));
+  const end = Math.max(...group.flatMap(({ args }) => [Date.parse(args.to), Date.parse(args.compareTo ?? args.to)]));
   if (end - start >= 366 * 86_400_000) throw new Error('Combined time range too wide');
   const queries = [
     Query.select([...columns]),

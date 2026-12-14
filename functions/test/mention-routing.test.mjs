@@ -15,7 +15,7 @@ async function runMentions(t, {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of [
-    'main.js', 'ai-response.js', 'mention-tools.js', 'mention-stats.js', 'public-history.js', 'utils.js',
+    'archive-text.js', 'archive-metrics.js', 'main.js', 'ai-response.js', 'mention-tools.js', 'mention-stats.js', 'public-history.js', 'utils.js',
     'earnings.js', 'earnings-publishing.js', 'earnings-backfill.js', 'sec-filings.js', 'sec-results.js',
   ]) {
     await copyFile(new URL(`../wykop-post/src/${file}`, import.meta.url), join(dir, file));
@@ -145,7 +145,8 @@ async function runMentions(t, {
   };
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
-    if (statsResponse && url.startsWith('https://fra.cloud.appwrite.io/v1/tablesdb/')) return statsResponse(url, options);
+    if (statsResponse && new URL(url).origin === 'https://fra.cloud.appwrite.io' &&
+        new URL(url).pathname.startsWith('/v1/tablesdb/')) return statsResponse(url, options);
     if (replies.length && url === 'https://wykop.pl/api/v3/entries/123/comments' && options.method === 'POST') {
       return Response.json({ data: { id: 456 } });
     }
@@ -197,17 +198,18 @@ async function runMentions(t, {
 test('text-only mentions use Gemini even with OpenRouter explicitly configured', async t => {
   const { generations, result } = await runMentions(t);
   assert.equal(result.status, 204);
-  assert.equal(generations.length, 1);
-  assert.equal(generations[0].apiKey, 'test-primary');
-  assert.equal(generations[0].model, 'gemini-3.5-flash-lite');
-  assert.deepEqual(generations[0].config.tools, [{ urlContext: {} }]);
-  const prompt = generations[0].contents.at(-1).text;
+  assert.equal(generations.length, 2);
+  assert.ok(generations[0].config.tools[0].functionDeclarations);
+  assert.equal(generations[1].apiKey, 'test-primary');
+  assert.equal(generations[1].model, 'gemini-3.5-flash-lite');
+  assert.deepEqual(generations[1].config.tools, [{ urlContext: {} }]);
+  const prompt = generations[1].contents.at(-1).text;
   assert.match(prompt, /Dane z raportu/);
   assert.match(prompt, /questionToAnswer/);
 });
 
 test('Gemini receives images and YouTube embeds from other comments in the same thread', async t => {
-  const { generations, requests, result } = await runMentions(t, { failures: [apiError(503)], comments: [{
+  const { generations: [, ...generations], requests, result } = await runMentions(t, { failures: [null, apiError(503)], comments: [{
     id: 456, author: { username: 'another-user' }, content: 'Zalaczniki do dyskusji.',
     votes: { up: 1 }, created_at: '2026-11-18 12:45:00',
     media: { photo: { url: 'https://example.com/chart.png' }, embed: { url: 'https://www.youtube.com/watch?v=test-video' } },
@@ -225,8 +227,8 @@ test('Gemini receives images and YouTube embeds from other comments in the same 
 const apiError = status => Object.assign(new Error('Provider failure'), { status });
 
 test('mention quota errors try the backup key on each configured model', async t => {
-  const { generations, delays, result } = await runMentions(t, {
-    useModelOverrides: true, failures: [apiError(429), apiError(503), apiError(429)],
+  const { generations: [, ...generations], delays, result } = await runMentions(t, {
+    useModelOverrides: true, failures: [null, apiError(429), apiError(503), apiError(429)],
   });
   assert.equal(result.status, 204);
   assert.deepEqual(generations.map(({ apiKey, model }) => [apiKey, model]), [
@@ -238,7 +240,7 @@ test('mention quota errors try the backup key on each configured model', async t
 });
 
 test('a missing backup advances to the next model on quota error', async t => {
-  const { generations, result } = await runMentions(t, { noBackupKey: true, failures: [apiError(429)] });
+  const { generations: [, ...generations], result } = await runMentions(t, { noBackupKey: true, failures: [null, apiError(429)] });
   assert.equal(result.status, 204);
   assert.deepEqual(generations.map(({ apiKey, model }) => [apiKey, model]), [
     ['test-primary', 'gemini-3.5-flash-lite'], ['test-primary', 'gemini-3.1-flash-lite'],
@@ -257,7 +259,7 @@ test('when the mention time budget expires the next poll can still see the notif
 test('external search failure leaves the model with an explicit empty search result list', async t => {
   const { generations, result } = await runMentions(t, { searchFails: true });
   assert.equal(result.status, 204);
-  const prompt = generations[0].contents.at(-1).text;
+  const prompt = generations.at(-1).contents.at(-1).text;
   assert.match(prompt, /"searchResults":\[\]/);
 });
 
@@ -437,14 +439,14 @@ test('statistics use only anonymous projected GETs and the final generation has 
   assert.equal(result.status, 204);
   assert.equal(generations.length, 2);
   const [plan, final] = generations;
-  assert.equal(plan.config.tools[0].functionDeclarations.length, 6);
+  assert.equal(plan.config.tools[0].functionDeclarations.length, 12);
   assert.equal(plan.config.httpOptions.timeout, 10_000);
   assert.doesNotMatch(plan.contents, /malicious comment|example.com|test-appwrite/);
   assert.deepEqual(final.config.tools, [{ urlContext: {} }]);
   assert.match(final.contents.at(-1).text, /"daysInFirstPlace":\{"posts":1/);
   assert.match(final.contents.at(-1).text, /Dane z raportu/);
   assert.doesNotMatch(JSON.stringify(generations), /private field|should not be sent|test-appwrite|test-wykop|test-search/);
-  const reads = requests.filter(r => r.url.startsWith('https://fra.cloud.appwrite.io'));
+  const reads = requests.filter(r => new URL(r.url).origin === 'https://fra.cloud.appwrite.io');
   assert.equal(reads.length, 1);
   const [read] = reads;
   assert.equal(read.method ?? 'GET', 'GET');
@@ -500,12 +502,33 @@ test('planning has a separate attempt limit and leaves time for the normal reply
   assert.match(generations[2].contents.at(-1).text, /"indexStats":\[\]/);
 });
 
-test('a comment on an unrelated mention cannot trigger statistics planning', async t => {
-  const { generations } = await runMentions(t, {
+test('semantic routing sees the question alone and a no-call decision skips public reads', async t => {
+  const { generations, requests } = await runMentions(t, {
     comments: [{ id: 42, content: statsQuestion, author: { username: 'other' }, votes: { up: 0 } }],
   });
-  assert.equal(generations.length, 1);
-  assert.deepEqual(generations[0].config.tools, [{ urlContext: {} }]);
+  assert.equal(generations.length, 2);
+  assert.doesNotMatch(generations[0].contents, /el_Vladi/);
+  assert.ok(!requests.some(r => r.url.includes('/tablesdb/')));
+  assert.deepEqual(generations[1].config.tools, [{ urlContext: {} }]);
+});
+
+test('informal questions can select archive tools without historical keywords', async t => {
+  const { generations, requests } = await runMentions(t, {
+    question: '@KrachSmieciuchIndex o czym gadał Tomek w maju?',
+    calls: [{ name: 'getTomekHistory', args: { question: 0, from: '2026-05-01', to: '2026-05-31' } }],
+    statsResponse: () => Response.json({ rows: [{
+      $createdAt: '2026-05-03T15:00:00Z', tomekAnalysis: JSON.stringify({ analysis: 'Obligacje', videoUrl: 'https://example.com/hidden' }),
+      summary: 'unrelated full text', topQuotes: 'private field',
+    }] }),
+  });
+  const read = requests.find(r => r.url.includes('/tablesdb/'));
+  assert.deepEqual(JSON.parse(new URL(read.url).searchParams.get('queries[]')),
+    ['select', ['$id', '$createdAt', 'tomekAnalysis']]);
+  assert.equal(generations.length, 2);
+  const prompt = generations[1].contents.at(-1).text;
+  assert.match(prompt, /Obligacje/);
+  assert.doesNotMatch(prompt, /hidden|unrelated full text|private field/);
+  assert.deepEqual(generations[1].config.tools, [{ urlContext: {} }]);
 });
 
 test('earnings lookup uses the published results only and paginates within the public table', async t => {

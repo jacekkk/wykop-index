@@ -28,9 +28,9 @@ On `wykop-post`, `GEMINI_MODEL` and `GEMINI_FALLBACK_MODEL` override the mention
 `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite`. A 429 tries the same
 model with the distinct backup key when configured. A 503 advances to the
 next model. Each batch prepares attachments once and allows up to four
-answer attempts, each up to 45 seconds, plus the optional statistics step below. Gemini generation has a deadline four
-minutes after the function starts, leaving one minute of the configured
-Appwrite timeout for publication and bookkeeping.
+answer attempts, each up to 45 seconds, plus the planning step below.
+Gemini generation stops four minutes after the function starts, leaving
+one minute of the configured Appwrite timeout for publication and bookkeeping.
 
 ## Public statistics in mention replies
 
@@ -47,6 +47,12 @@ is required.
 | `getActivityLeaderboard` | Up to ten leaders in one of those categories, with a flag for ties at the cutoff |
 | `getTopicTrends` | Days an asset appeared among the three main topics, split by month |
 | `getEarningsHistory` | Up to eight dated reports for a ticker from posted results, with available EPS and revenue figures |
+| `getDailySummaries` | Latest three daily summaries with their index and top topics |
+| `getQuoteHistory` | Up to ten users ranked by days quoted or count of selected quotes with a given mood, plus up to four excerpts for a user or search term |
+| `getTomekHistory` | Up to four distinct videos with saved analysis excerpts, optionally filtered by phrase |
+| `getActivityTrends` | Daily coverage, growth, extremes and monthly averages for posts, unique users, followers or the index |
+| `compareMetrics` | Pearson correlation, longest streak strictly above or below a threshold, or two period averages |
+| `searchHistory` | Literal case- and accent-insensitive search of daily summaries, topic commentary and Tomek analyses, with up to five dated excerpts |
 
 Rankings include ties, count a user at most once per category per Warsaw day,
 and combine `vladi_putin` with `el_Vladi`. Only daily winners were recorded.
@@ -54,13 +60,26 @@ The archive cannot establish a user's total annual comment count. Topic
 frequency measures discussion, not how bullish users were about a stock.
 A day without a usable ranking or topic list does not enter its denominator.
 
+The last reading per Warsaw day supplies the daily statistics. Tomek searches
+include intraday analyses by analysis date and deduplicate by video. These
+records contain the bot's summaries, not transcripts or verified forecasts.
+Text matches cover archived commentary only. Quote moods describe the selected
+quotes. The absence of a match says nothing about posts outside the archive.
+
+Rolling 24-hour activity snapshots can overlap. The tools report observed
+values and averages, never cumulative post or unique user totals. Missing
+calendar days break streaks. A correlation requires at least three matching
+days and variation in both metrics. A period comparison reports the second
+period's mean minus the first.
+
 ### Access and cost
 
-- Only likely history questions trigger a separate Gemini function selection
-  step. This keyword filter can miss unusual phrasing. The planner sees up to
-  six questions (800 characters each), their authors, and today's date.
-  Thread content, search results and attachments only enter the answer step.
-- A typical matching batch uses one extra Gemini request. Planning allows two
+- Gemini decides whether to look up history from each batch's first six
+  nonblank questions (800 characters each), their authors and today's date.
+  Subscription opt-outs skip planning. Thread content, search results and
+  attachments only enter the answer step. Ordinary questions can skip reads.
+- Each eligible batch typically uses one additional Gemini request, even
+  when no lookup is needed. Idle polls make no Gemini calls. Planning allows two
   attempts of up to ten seconds each, and skips attempts with less than 60
   seconds of generation budget left. Reads share up to eight seconds. The
   final generation reuses the facts across retries and retains URL Context,
@@ -74,8 +93,10 @@ A day without a usable ranking or topic list does not enter its denominator.
 - Each table is read in pages of 100, capped at eight pages for sentiment
   and four for earnings. If a complete result cannot be established within
   those limits the bot discards partial data. The answer prompt instructs
-  Gemini to acknowledge missing evidence. It receives aggregates and selected
-  numeric fields. No raw rows, subscriber lists or tool errors are passed on.
+  Gemini to acknowledge missing evidence. It receives aggregates,
+  selected numeric fields and short public excerpts. Archived text is
+  untrusted and only enters the final turn without archive tools. No raw rows,
+  subscriber lists or tool errors are passed on.
 - Only matching entry and author pairs can receive a reply. The bot uses
   the original notification for the destination, stored URL and question.
   Ambiguous matches, duplicate replies, opt-outs and oversized replies are skipped.
