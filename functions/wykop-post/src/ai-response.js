@@ -17,14 +17,14 @@ export function parseRepliesResponse(text) {
 // participating. For direct "who went quiet" questions use only the counts
 // from this question's comparison, even if Gemini guessed a cause or name.
 const rankingLabels = {
-  combined: 'aktywności łącznej', posts: 'wpisów', comments: 'komentarzy', tripleCrowns: 'potrójnych koron',
+  combinedLeaders: 'aktywności łącznej', postLeaders: 'wpisów', commentLeaders: 'komentarzy', tripleCrowns: 'potrójnych koron',
 };
 
 function quieterUsers(stats) {
   const limit = 'Kto zamilkł? Tego nie wiem. Widzę tylko, kto wygrywał danego dnia.';
-  const facts = stats?.find(s => s.name === 'compareUserActivity' && s.facts.declines)?.facts;
-  if (!facts) return limit + ' Brakuje mi porównania dwóch okresów z rankingami.';
-  const { category, first, second, declines } = facts;
+  const comparison = stats?.find(s => s.operation === 'shareChange' && s.facts.declines);
+  if (!comparison) return limit + ' Brakuje mi porównania dwóch okresów z rankingami.';
+  const { field: category, facts: { first, second, declines } } = comparison;
   const date = iso => iso.split('-').reverse().join('.');
   const period = p => `${date(p.from)} – ${date(p.to)}`;
   const dates = `Porównuję ${period(first)} i ${period(second)}.`;

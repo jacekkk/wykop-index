@@ -1,6 +1,5 @@
 import { Query } from 'node-appwrite';
-import { metrics } from './archive-metrics.js';
-import { activityColumns } from './mention-stats.js';
+import { columnsFor } from './archive-schema.js';
 
 // Use the same public access as the charts. Never attach the bot's API key,
 // accept an arbitrary URL or fall back to privileged reads on access errors.
@@ -8,40 +7,9 @@ import { activityColumns } from './mention-stats.js';
 export async function readPublicHistory(group, earnings, signal) {
   const table = earnings ? 'earnings' : 'sentiment';
   const columns = new Set(['$id', '$createdAt']);
-  for (const { name, args } of group) {
-    switch (name) {
-      case 'compareUserActivity':
-      case 'getActivityLeaderboard':
-      case 'getUserStats':
-        if (name !== 'getUserStats' && args.category !== 'tripleCrowns') {
-          columns.add(activityColumns[args.category]);
-          break;
-        }
-        for (const column of Object.values(activityColumns)) columns.add(column);
-        break;
-      case 'getDailySummaries':
-        columns.add('summary');
-        columns.add('sentiment');
-        columns.add('mostDiscussed');
-        break;
-      case 'getQuoteHistory': columns.add('topQuotes'); break;
-      case 'getTomekHistory': columns.add('tomekAnalysis'); break;
-      case 'searchHistory':
-        columns.add('summary');
-        columns.add('mostDiscussed');
-        columns.add('tomekAnalysis');
-        break;
-      case 'getActivityTrends':
-      case 'compareMetrics':
-        columns.add(metrics[args.metric]);
-        if (args.otherMetric) columns.add(metrics[args.otherMetric]);
-        break;
-      case 'getTopicTrends': columns.add('mostDiscussed'); break;
-      case 'getEarningsHistory': columns.add('earnings'); columns.add('posted'); break;
-      case 'getSentimentHistory':
-      case 'getSentimentExtremes': columns.add('sentiment'); break;
-      default: throw new Error('Unknown statistic');
-    }
+  for (const { args } of group) {
+    if (args.table !== table) throw new Error('Invalid archive read');
+    for (const column of columnsFor(args)) columns.add(column);
   }
   // Pad both sides for Warsaw time and US earnings dates, then filter
   // precisely by the local date of the reading or the report itself.

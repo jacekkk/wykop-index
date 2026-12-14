@@ -1,11 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { summarize } from '../wykop-post/src/mention-stats.js';
+import { evaluate } from '../wykop-post/src/mention-stats.js';
+import { validateCall } from '../wykop-post/src/archive-schema.js';
 import { addMentionStats } from '../wykop-post/src/mention-tools.js';
 
 const range = { from: '2026-01-01', to: '2026-02-28' };
 const row = (date, values) => ({ $createdAt: date + 'T11:00:00Z', ...values });
-const stats = (name, args, rows) => summarize(name, { ...range, ...args }, rows);
+function run(name, args, rows) {
+  const input = { table: 'sentiment', question: 0, ...range, ...args };
+  const valid = validateCall({ name, args: input }, '2026-12-14', 1);
+  assert.ok(valid, JSON.stringify(input));
+  return evaluate({ name, args: valid }, rows);
+}
+const where = (field, op, value) => ({ field, op, value });
+const query = (args, rows) => run('queryDatabase', args, rows);
+const stats = (args, rows) => run('aggregateDatabase', args, rows);
 
 test('summaries use final Warsaw snapshots and expose only bounded public fields', () => {
   const rows = [
@@ -20,16 +29,16 @@ test('summaries use final Warsaw snapshots and expose only bounded public fields
     },
     { $createdAt: '2026-01-01T23:00:00Z', summary: 'a'.repeat(950), mostDiscussed: 'invalid' },
   ];
-  const result = stats('getDailySummaries', {}, rows);
-  assert.equal(result.availableDays, 2);
-  assert.deepEqual(result.latest[0], {
+  const result = query({ fields: ['date', 'index', 'summary', 'topics'], order: 'asc' }, rows);
+  assert.equal(result.coverage.available, 2);
+  assert.deepEqual(result.records[0], {
     date: '2026-01-01',
     index: 42,
     summary: 'evening',
-    topics: ['ABC — CEO'],
+    topics: ['ABC'],
   });
-  assert.equal(result.latest[1].date, '2026-01-02');
-  assert.equal(result.latest[1].summary.length, 551);
+  assert.equal(result.records[1].date, '2026-01-02');
+  assert.equal(result.records[1].summary.length, 551);
   assert.doesNotMatch(JSON.stringify(result), /outside|morning|hidden|example|unrelated/);
 });
 
@@ -47,17 +56,18 @@ test('quotes merge legacy strings and structured quotes, keeping days and mood c
     row('2026-01-03', { topQuotes: JSON.stringify(['other (bearish) "krach"', 'third: bez etykiety']) }),
     row('2026-01-04', { topQuotes: '{bad' }),
   ];
-  const ranking = stats('getQuoteHistory', { mood: 'bearish' }, rows);
-  assert.equal(ranking.daysWithQuotes, 3);
-  assert.equal(ranking.leaders[0].user, 'other');
-  assert.equal(ranking.leaders[0].bearish, 2);
-  const user = stats('getQuoteHistory', { username: 'vladi_putin' }, rows);
-  assert.deepEqual(user.leaders, [
-    { user: 'el_vladi', quotedDays: 2, bullish: 1, bearish: 1, neutral: 1, unknown: 0 },
-  ]);
-  assert.equal(user.examples.length, 3);
-  assert.doesNotMatch(JSON.stringify(user), /hidden/);
-  assert.equal(stats('getQuoteHistory', { term: 'krach' }, rows).examples.length, 1);
+  const ranking = stats({ view: 'quotes', filters: [where('mood', 'eq', 'bearish')], operation: 'count', groupBy: 'user' }, rows);
+  assert.equal(ranking.coverage.matched, 3);
+  assert.equal(ranking.groups[0].key, 'other');
+  assert.equal(ranking.groups[0].count, 2);
+  const person = { view: 'quotes', filters: [where('user', 'eq', 'vladi_putin')] };
+  const user = stats({ ...person, operation: 'count', groupBy: 'mood' }, rows);
+  assert.deepEqual(user.groups.map(g => [g.key, g.count]), [['bearish', 1], ['bullish', 1], ['neutral', 1]]);
+  assert.equal(stats({ ...person, operation: 'distinctDays' }, rows).count, 2);
+  const quotes = query({ ...person, fields: ['date', 'quote', 'user'] }, rows);
+  assert.equal(quotes.records.length, 3);
+  assert.doesNotMatch(JSON.stringify(quotes), /hidden/);
+  assert.equal(query({ view: 'quotes', fields: ['quote'], filters: [where('quote', 'contains', 'krach')] }, rows).records.length, 1);
 });
 
 test('Tomek uses intraday analyses, deduplicates repeated videos and separates publication dates', () => {
@@ -72,15 +82,14 @@ test('Tomek uses intraday analyses, deduplicates repeated videos and separates p
     { $createdAt: '2026-01-02T18:00:00Z', tomekAnalysis: null },
     row('2026-01-03', { tomekAnalysis: JSON.stringify({ videoTitle: 'Inny', analysis: 'złoto' }) }),
   ];
-  const result = stats('getTomekHistory', { term: 'bitcoin' }, rows);
-  assert.equal(result.matchingVideos, 1);
-  assert.deepEqual(result.latest[0], {
-    analysisDate: '2026-01-02',
-    publishedAt: '2025-12-31T16:00:00.000Z',
-    excerpt: 'Rynek — Bitcoin spada',
+  const videos = { view: 'videos', fields: ['date', 'publishedAt', 'title', 'analysis'] };
+  const result = query({ ...videos, filters: [where('analysis', 'contains', 'bitcoin')] }, rows);
+  assert.equal(result.coverage.matched, 1);
+  assert.deepEqual(result.records[0], {
+    date: '2026-01-02', publishedAt: '2025-12-31T16:00:00.000Z', title: 'Rynek', analysis: 'Bitcoin spada',
   });
-  assert.equal(stats('getTomekHistory', {}, rows).matchingVideos, 2);
-  assert.equal(stats('getTomekHistory', { term: 'ropa' }, rows).matchingVideos, 0);
+  assert.equal(query(videos, rows).records.length, 2);
+  assert.equal(query({ ...videos, filters: [where('analysis', 'contains', 'ropa')] }, rows).records.length, 0);
 });
 
 test('literal search matches Polish text across selected sources once per day', () => {
@@ -92,14 +101,14 @@ test('literal search matches Polish text across selected sources once per day', 
     }),
     row('2026-01-04', { topQuotes: '["złoto"]', summary: 'brak dopasowania' }),
   ];
-  const result = stats('searchHistory', { term: 'zloto' }, rows);
-  assert.equal(result.availableDays, 4);
-  assert.equal(result.matchingDays, 3);
+  const result = query({ fields: ['date', 'commentary'], filters: [where('commentary','contains','zloto')], order: 'asc' }, rows);
+  assert.equal(result.coverage.available, 4);
+  assert.equal(result.coverage.matched, 3);
   assert.deepEqual(
-    result.latest.map((x) => x.source),
-    ['summary', 'topic', 'tomek'],
+    result.records.map((x) => x.date),
+    ['2026-01-01', '2026-01-02', '2026-01-03'],
   );
-  assert.match(result.latest[2].excerpt, /złoto/);
+  assert.match(result.records[2].commentary, /złoto/);
   assert.doesNotMatch(JSON.stringify(result), /hidden/);
 });
 
@@ -113,23 +122,22 @@ const numbers = [
 ];
 
 test('activity uses observed days, preserving missing measurements and negative growth', () => {
-  const followers = stats('getActivityTrends', { metric: 'followers' }, numbers);
+  const followers = stats({ operation: 'trend', field: 'followers' }, numbers);
   assert.equal(followers.change, -1);
-  assert.equal(followers.days, 4);
-  assert.deepEqual(followers.monthly[1], { month: '2026-02', days: 2, average: 499.5, last: 500 });
-  assert.equal(stats('getActivityTrends', { metric: 'posts' }, numbers).average, 20);
-  assert.equal(stats('getActivityTrends', { metric: 'users' }, numbers).days, 0);
+  assert.equal(followers.count, 4);
+  assert.deepEqual(followers.groups[1], { key: '2026-02', available: 2, count: 2, average: 499.5 });
+  assert.equal(stats({ operation: 'trend', field: 'posts' }, numbers).average, 20);
+  assert.equal(stats({ operation: 'trend', field: 'users' }, numbers).count, 0);
 });
 
 test('correlations use complete pairs and are unavailable for constant or sparse values', () => {
-  const args = { operation: 'correlation', metric: 'index', otherMetric: 'posts' };
-  const result = stats('compareMetrics', args, numbers);
-  assert.equal(result.pairedDays, 3);
+  const args = { operation: 'correlation', field: 'index', otherField: 'posts' };
+  const result = stats(args, numbers);
+  assert.equal(result.pairedRecords, 3);
   assert.equal(result.pearson, -1);
-  assert.equal(stats('compareMetrics', args, numbers.slice(0, 3)).pearson, null);
+  assert.equal(stats(args, numbers.slice(0, 3)).pearson, null);
   assert.equal(
     stats(
-      'compareMetrics',
       args,
       numbers.map((r) => ({ ...r, sentiment: 50 })),
     ).pearson,
@@ -138,29 +146,28 @@ test('correlations use complete pairs and are unavailable for constant or sparse
 });
 
 test('streaks break on gaps and strict thresholds, comparisons cover both inclusive periods', () => {
-  const result = stats('compareMetrics', { operation: 'streak', metric: 'index', below: 50 }, numbers);
+  const result = stats({ operation: 'streak', filters: [where('index', 'lt', '50')] }, numbers);
   assert.deepEqual(result.longest, { days: 2, from: '2026-01-31', to: '2026-02-01' });
   const args = {
-    operation: 'periods',
-    metric: 'index',
+    operation: 'compare',
+    field: 'index',
     to: '2026-01-31',
     compareFrom: '2026-02-01',
     compareTo: '2026-02-02',
   };
-  const comparison = stats('compareMetrics', args, numbers);
-  assert.equal(comparison.first.days, 3);
-  assert.equal(comparison.second.days, 2);
+  const comparison = stats(args, numbers);
+  assert.equal(comparison.first.count, 3);
+  assert.equal(comparison.second.count, 2);
   assert.equal(comparison.secondMinusFirstMean, 25);
-  assert.equal(stats('compareMetrics', args, numbers.slice(0, 4)).secondMinusFirstMean, null);
+  assert.equal(stats(args, numbers.slice(0, 4)).secondMinusFirstMean, null);
 });
 
 test('period comparisons round the difference only after subtracting both means', () => {
   const rows = [1, 1, 2, 1, 2, 2].map((sentiment, i) => row('2026-01-0' + (i + 1), { sentiment }));
   const result = stats(
-    'compareMetrics',
     {
-      operation: 'periods',
-      metric: 'index',
+      operation: 'compare',
+      field: 'index',
       to: '2026-01-03',
       compareFrom: '2026-01-04',
       compareTo: '2026-01-06',
@@ -172,14 +179,14 @@ test('period comparisons round the difference only after subtracting both means'
 
 test('the planner can choose comparisons and search for questions without any predefined trigger', async () => {
   const notifications = [{ questionToAnswer: 'No i jak to wypadło w porównaniu ze styczniem?' }];
-  const args = { question: 0, ...range };
+  const args = { table: 'sentiment', question: 0, ...range };
   await addMentionStats(notifications, {
     plan: async () => [
       {
-        name: 'compareMetrics',
-        args: { ...args, operation: 'correlation', metric: 'posts', otherMetric: 'index' },
+        name: 'aggregateDatabase',
+        args: { ...args, operation: 'correlation', field: 'posts', otherField: 'index' },
       },
-      { name: 'searchHistory', args: { ...args, term: 'złoto' } },
+      { name: 'queryDatabase', args: { ...args, fields: ['summary'], filters: [where('summary', 'contains', 'złoto')] } },
     ],
     read: async () => numbers,
     deadline: Date.now() + 5000,
@@ -187,5 +194,5 @@ test('the planner can choose comparisons and search for questions without any pr
   });
   const stats = notifications[0].indexStats;
   assert.equal(stats[0].facts.pearson, -1);
-  assert.equal(stats[1].facts.matchingDays, 0);
+  assert.equal(stats[1].facts.coverage.matched, 0);
 });

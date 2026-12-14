@@ -34,62 +34,100 @@ one minute of the configured Appwrite timeout for publication and bookkeeping.
 
 ## Public statistics in mention replies
 
-Questions such as “Kiedy ostatnio indeks był poniżej 20?” and “Kto w listopadzie
-najczęściej wygrywał ranking komentarzy?” can use the bot's public archive.
-No MCP server, new secret, database migration or change to Appwrite permissions
-is required.
+Gemini can use exactly three read-only database tools. Their schema is local
+to `wykop-post`. The planner receives it with the questions and can request
+data immediately. The same tools cannot discover, read or write `replies`,
+`subscribers` or any other tables. The normal bot code still saves successful
+replies and manages subscriptions separately.
 
-| Gemini function | What the bot computes locally |
+| Tool | What the bot does |
 | --- | --- |
-| `getSentimentHistory` | Last reading per Warsaw day, mean, range, latest 14 daily values and optional strict threshold count and last match |
-| `getSentimentExtremes` | Minimum and maximum over all recorded readings, including intraday updates |
-| `getUserStats` | One handle's days in first place for posts, comments, combined activity and all three together |
-| `getActivityLeaderboard` | Up to ten leaders in one of those categories, with a flag for ties at the cutoff |
-| `compareUserActivity` | Change in the share of ranked days won by one user, or up to five biggest declines and gains |
-| `getTopicTrends` | Days an asset appeared among the three main topics, split by month |
-| `getEarningsHistory` | Up to eight dated reports for a ticker from posted results, with available EPS and revenue figures |
-| `getDailySummaries` | Latest three daily summaries with their index and top topics |
-| `getQuoteHistory` | Up to ten users ranked by days quoted or count of selected quotes with a given mood, plus up to four excerpts for a user or search term |
-| `getTomekHistory` | Up to four distinct videos with saved analysis excerpts, optionally filtered by phrase |
-| `getActivityTrends` | Daily coverage, growth, extremes and monthly averages for posts, unique users, followers or the index |
-| `compareMetrics` | Pearson correlation, longest streak strictly above or below a threshold, or two period averages |
-| `searchHistory` | Literal case- and accent-insensitive search of daily summaries, topic commentary and Tomek analyses, with up to five dated excerpts |
+| `describeDatabase` | Returns public tables, views, field names and types without making a network request |
+| `queryDatabase` | Selects fields, filters, sorts and returns a limited set of public records |
+| `aggregateDatabase` | Computes counts, grouped statistics, trends, correlations, streaks, frequencies and period comparisons over the full matching set |
 
-Rankings include ties, count a user at most once per category per Warsaw day,
-and combine `vladi_putin` with `el_Vladi`. Only daily winners were recorded.
-The archive cannot establish a user's total annual comment count. Topic
-frequency measures discussion, not how bullish users were about a stock.
-A day without a usable ranking or topic list does not enter its denominator.
+The [schema and validation rules](wykop-post/src/archive-schema.js) define
+the available data. The bot maps logical fields to fixed Appwrite columns.
 
-The last reading per Warsaw day supplies the daily statistics. Tomek searches
-include intraday analyses by analysis date and deduplicate by video. These
-records contain the bot's summaries, not transcripts or verified forecasts.
-Text matches cover archived commentary only. Quote moods describe the selected
-quotes. The absence of a match says nothing about posts outside the archive.
+| Table | View | Public data |
+| --- | --- | --- |
+| `sentiment` | `daily` (default) | Last reading per Warsaw date, index, rolling posts and unique users, followers, daily winners, top topics, summary and searchable commentary |
+| `sentiment` | `readings` | The same fields for every reading, including intraday highs and lows |
+| `sentiment` | `quotes` | Selected quote text, handle and mood, one record per quote in the daily snapshot |
+| `sentiment` | `videos` | Most recent saved analysis per video in the range, title, analysis date and publication time |
+| `earnings` | `reports` (default) | Posted reports with actual EPS or revenue, ticker, report date, available estimates, EPS surprise and SEC GAAP flag |
 
-Rolling 24-hour activity snapshots can overlap. The tools report observed
-values and averages, never cumulative post or unique user totals. Missing
-calendar days break streaks. A correlation requires at least three matching
-days and variation in both metrics. A period comparison reports the second
-period's mean minus the first.
+Every request includes a question number. Reads require a table and accept
+an inclusive `from` and `to`, defaulting to the last 366 Warsaw dates. Up to
+three filters are combined with AND. Comparisons on numbers and dates
+support `eq`, `lt`, `lte`, `gt` and `gte`. Use `contains` for literal text
+search or list membership and `eq` for categorical fields.
+
+For example, to answer “Kiedy ostatnio indeks spadł poniżej 20 przy ponad
+300 wpisach?” the planner can call `queryDatabase` with these arguments.
+
+```json
+{
+  "question": 0,
+  "table": "sentiment",
+  "fields": ["date", "index", "posts"],
+  "filters": [
+    {"field": "index", "op": "lt", "value": "20"},
+    {"field": "posts", "op": "gt", "value": "300"}
+  ],
+  "sortBy": "date",
+  "order": "desc",
+  "limit": 1
+}
+```
+
+For monthly counts of days XTB appeared among the three most discussed
+assets, `aggregateDatabase` can use the following arguments.
+
+```json
+{
+  "question": 0,
+  "table": "sentiment",
+  "operation": "count",
+  "groupBy": "month",
+  "filters": [{"field": "topics", "op": "contains", "value": "XTB"}]
+}
+```
+
+Counts, distinct days and numeric summaries can group by month, weekday
+or a category in the chosen view. Non-calendar groups are ranked by count.
+Missing calendar days break streaks. Pearson correlation requires at least
+three paired observations and variation in both measures. Rolling 24-hour
+windows overlap, so cumulative post and user counts are unavailable.
+
+Results report the source record count, records with usable filtering,
+sorting and measurement fields, and records matching all filters.
+Projections may contain nulls. A query returns at most seven fields and
+15 records. Grouped statistics return up to 15 groups. Each result is
+limited to 6,000 serialized characters. Excerpts may be shortened and the
+bot signals omitted records and clipped lists. Missing coverage cannot
+establish that something never happened.
 
 ### Comparing activity and explaining limits
 
-For “Kto ostatnio zamilkł?” the bot can compare how often each user led
-the ranking. Someone who led on 5 of 16 recorded days and then 2 of 22
-went from 31.25% to 9.09%, a drop of 22.16 percentage points. The archive
-cannot establish whether they stopped writing or why.
+Use `frequency` on a daily leader list to count wins including ties. With
+a username and no field it reports all four rankings separately. The handles
+`vladi_putin` and `el_Vladi` count as one person. A triple crown means
+leading posts, comments and combined activity on the same day.
 
-`compareUserActivity` accepts posts, comments, combined activity or triple
-crowns. Provide two chronological, non-overlapping inclusive periods using
-`from`, `to`, `compareFrom` and `compareTo`. Omitting all dates compares the last
-two complete 30-day windows ending yesterday in Warsaw. An undated event
-such as a bear market has no known start date in the archive. Each window
-reports its own coverage. Without a usable ranking in both windows the
-comparison is unavailable. A user absent from a covered ranking has zero
-wins. Ties count and both aliases use the same handle.
+For “Kto ostatnio zamilkł?” use `shareChange` on `combinedLeaders`. Someone
+who led on 5 of 16 recorded days and then 2 of 22 went from 31.25% to 9.09%,
+a drop of 22.16 percentage points. The archive cannot establish whether
+they stopped writing or why.
 
-Gemini is instructed to separate facts from jokes and to avoid inventing
+`shareChange` and numeric `compare` accept two chronological, non-overlapping
+inclusive periods using `from`, `to`, `compareFrom` and `compareTo`. Omitting
+all dates compares two complete 30-day windows ending yesterday in Warsaw.
+An undated event such as a bear market has no known start date in the archive.
+A user absent from a covered ranking has zero wins. A missing ranking gives
+no evidence either way.
+
+Gemini is instructed to separate facts from jokes and avoid inventing
 personal financial circumstances, motives or production credits. The reply
 code also handles common Polish questions about who went quiet and who
 edited the bot's recap. These checks only cover specific phrasings.
@@ -99,7 +137,7 @@ edited the bot's recap. These checks only cover specific phrasings.
 Appwrite execution logs include a `Mention lookup` JSON record for each
 validated call. It contains the tool name, question number in the planning
 batch, dates, filters, outcome and relevant counts, including zero matches.
-Names, search phrases and free-text topics in these records are redacted.
+Usernames and nonnumeric filter values in these records are redacted.
 Raw questions, result text, credentials and backend error bodies are excluded.
 The planner logs empty selections, rejected calls and limits separately.
 A completed lookup can have insufficient coverage for a comparison.
