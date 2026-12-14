@@ -1,6 +1,6 @@
-import { cleanJsonResponse } from './utils.js';
+import { applyCurrentQuoteGuard, cleanJsonResponse } from './utils.js';
 
-const fields = ['postId', 'username', 'url', 'post', 'reply'];
+const fields = ['questionId', 'postId', 'username', 'reply'];
 
 export function parseRepliesResponse(text) {
   const replies = cleanJsonResponse(text);
@@ -13,30 +13,27 @@ export function parseRepliesResponse(text) {
   return replies;
 }
 
-// The model supplies reply text, never the destination or a stored URL.
-// For repeated mentions by the same author require the original question.
+// A batch-local index distinguishes repeated mentions by the same author.
+// Neither the publishing path nor the saved question comes from the model.
 export function bindReplies(replies, notifications) {
   const used = new Set();
   const bound = [];
   for (const item of replies) {
-    if (!['string', 'number'].includes(typeof item.postId) ||
+    if (!Number.isInteger(item.questionId) || used.has(item.questionId) ||
+        !['string', 'number'].includes(typeof item.postId) ||
         typeof item.reply !== 'string' || !item.reply.trim() || item.reply.length > 800) continue;
-    const matches = notifications.filter(n =>
-      String(n.post.id) === String(item.postId) && n.replyToUsername === item.username);
-    const targets = matches.length > 1 ? matches.filter(m => m.questionToAnswer === item.post) : matches;
-    if (targets.length !== 1) continue;
-    const [n] = targets;
-    if (used.has(n) || !n.replyToUsername ||
-        typeof n.questionToAnswer !== 'string' || !n.questionToAnswer.trim() ||
+    const n = notifications[item.questionId];
+    if (!n || String(n.post.id) !== String(item.postId) || n.replyToUsername !== item.username ||
+        !n.replyToUsername || typeof n.questionToAnswer !== 'string' || !n.questionToAnswer.trim() ||
         /@KrachSmieciuchIndex:?\s+nie wo[łl]aj/i.test(n.questionToAnswer)) continue;
-    used.add(n);
-    bound.push({
-      postId: n.post.id,
+    used.add(item.questionId);
+    bound.push(applyCurrentQuoteGuard({
+      questionId: item.questionId,
       username: n.replyToUsername,
-      url: n.commentId ? n.post.url + '#' + n.commentId : n.post.url,
+      url: n.commentId ? `${n.post.url}/komentarz/${n.commentId}` : n.post.url,
       post: n.questionToAnswer.slice(0, 300),
       reply: item.reply.trim().replace(/(?<![\w/])@(?=[\w-])/g, ''),
-    });
+    }, n));
   }
   return bound;
 }

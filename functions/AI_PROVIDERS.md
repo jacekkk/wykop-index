@@ -152,8 +152,28 @@ Reference: [Appwrite non-interactive CLI deployments](https://appwrite.io/docs/t
   and URL-context processing. Supported attachments elsewhere in the fetched
   thread are still included when the mentioning comment itself has no media.
   All mention replies remain dependent on Gemini availability.
-- Mention replies use the existing flat JSON-array contract and current-price guard.
-  Idle polls make no Gemini request.
+- Idle polls make no Gemini request.
+
+## Wykop thread replies
+
+The bot reads the newest 25 top-level comments with expanded replies, then
+fetches individual questions missing from that page and the ancestors of
+nested questions. These reads share an eight-second timeout. The question
+and its ancestors have priority in the 50-comment context. A full notification
+can still supply the question if a context read fails.
+
+Gemini returns a question number, entry ID, author and answer. The bot checks
+the entry and author against that question and uses its original destination,
+live quote and source link. Duplicate notifications for one comment are
+combined within each poll. Generic reply alerts require an explicit bot tag.
+
+Entry mentions receive a top-level comment. Comment mentions use the
+[Wykop v3 reply endpoint](https://doc.wykop.pl/resources/entries-threads/entries_threads_entry_comments_comment_subcomments.yaml).
+At nesting level seven, the bot tags the asker alongside their comment under
+the same parent. Only an explicit nesting-limit rejection permits a second
+write under that parent. A missing parent at the limit, a timeout or a
+different rejection never triggers a top-level fallback. The saved link
+always points to the original question.
 
 ## Tests
 

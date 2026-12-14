@@ -5,17 +5,20 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+const threadUrl = 'https://wykop.pl/api/v3/entries-threads/123/comments';
+
 // Run the real entrypoint with isolated SDK stubs and an allowlisted fetch mock.
 // Every request, including Wykop writes, stays inside this test process.
 async function runMentions(t, {
   comments = [], failures = [], idle = false, noBackupKey = false,
   question, calls, statsResponse, replies = [],
+  events, ancestors = [], threadPost, expectPostError = false, detail,
   earningsRun, useModelOverrides = false, searchFails = false, elapsedOnFailure = 0,
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of [
-    'archive-text.js', 'archive-metrics.js', 'main.js', 'ai-response.js', 'mention-tools.js', 'mention-stats.js', 'public-history.js', 'utils.js',
+    'wykop-threads.js', 'archive-text.js', 'archive-metrics.js', 'main.js', 'ai-response.js', 'mention-tools.js', 'mention-stats.js', 'public-history.js', 'utils.js',
     'earnings.js', 'earnings-publishing.js', 'earnings-backfill.js', 'sec-filings.js', 'sec-results.js',
   ]) {
     await copyFile(new URL(`../wykop-post/src/${file}`, import.meta.url), join(dir, file));
@@ -143,12 +146,23 @@ async function runMentions(t, {
     },
     comment: { id: 345, content: question ?? '@KrachSmieciuchIndex co sadzisz o wynikach?', author: { username: 'user' } },
   };
+  const [first, second = []] = events ? events(notification) : [[notification]];
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
     if (statsResponse && new URL(url).origin === 'https://fra.cloud.appwrite.io' &&
         new URL(url).pathname.startsWith('/v1/tablesdb/')) return statsResponse(url, options);
-    if (replies.length && url === 'https://wykop.pl/api/v3/entries/123/comments' && options.method === 'POST') {
-      return Response.json({ data: { id: 456 } });
+    if (url === `${threadUrl}?limit=25&expanded=true&sort=newest`) return Response.json({ data: { items: comments } });
+    if (url === threadUrl || url.startsWith(threadUrl + '/')) {
+      if (options.method === 'POST') {
+        if (threadPost) return threadPost(url);
+        return Response.json({ data: { id: 456 } }, { status: 201 });
+      }
+      if (url.endsWith('/ancestors')) return Response.json({ data: ancestors });
+      if (url.endsWith('?comments_limit=0')) {
+        if (detail) return detail(url);
+        const match = [...first, ...second].find(n => url === `${threadUrl}/${n.comment?.id}?comments_limit=0`);
+        if (match) return Response.json({ data: match.comment });
+      }
     }
     if (earningsRun) {
       if (url.startsWith('https://api.nasdaq.com/api/calendar/earnings')) {
@@ -173,15 +187,14 @@ async function runMentions(t, {
       }
     }
     if (url === 'https://wykop.pl/api/v3/refresh-token') return Response.json({ data: { token: 'test-token' } });
-    if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : [notification] });
-    if (url === 'https://wykop.pl/api/v3/notifications/entries?page=2') return Response.json({ data: [] });
-    if (url === 'https://wykop.pl/api/v3/entries/123/comments?page=1&limit=50') return Response.json({ data: comments });
+    if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : first });
+    if (url === 'https://wykop.pl/api/v3/notifications/entries?page=2') return Response.json({ data: second });
     if (url === 'https://api.tavily.com/search') {
       if (searchFails) return new Response(null, { status: 503 });
       return Response.json({ results: [{ title: 'Wyniki', url: 'https://example.com/results', content: 'Dane z raportu.' }] });
     }
     if (url === 'https://example.com/chart.png') return new Response('test image bytes', { headers: { 'Content-Type': 'image/png' } });
-    if (url === 'https://wykop.pl/api/v3/notifications/entries/notification-1' && options.method === 'PUT') return Response.json({});
+    if (options.method === 'PUT' && [...first, ...second].some(n => url === `https://wykop.pl/api/v3/notifications/entries/${n.id}`)) return Response.json({});
     assert.fail(`Unexpected request: ${options.method || 'GET'} ${url}`);
   });
   const { default: main } = await import(pathToFileURL(join(dir, 'main.js')).href);
@@ -190,9 +203,10 @@ async function runMentions(t, {
     res: { empty: () => ({ status: 204 }), json: (body, status) => ({ body, status }) },
     log: message => logs.push(message), error: message => errors.push(message),
   });
-  if (result.status === 204 && !earningsRun?.expectError) assert.deepEqual(errors, []);
+  if (result.status === 204 && !expectPostError && !earningsRun?.expectError) assert.deepEqual(errors, []);
   assert.ok(requests.every(request => !request.url.startsWith('https://openrouter.ai/')));
-  return { generations, requests, delays, logs, result, errors, saved };
+  const posts = requests.filter(r => r.method === 'POST' && new URL(r.url).pathname.startsWith('/api/v3/entries'));
+  return { generations, requests, delays, logs, result, errors, saved, posts };
 }
 
 test('text-only mentions use Gemini even with OpenRouter explicitly configured', async t => {
@@ -424,7 +438,7 @@ test('late data lookups rotate past unresolved companies while keeping the origi
 
 const statsQuestion = '@KrachSmieciuchIndex ile razy @el_Vladi wygrał ranking wpisów?';
 const calls = [{ name: 'getUserStats', args: { question: 0, from: '2026-10-01', to: '2026-10-31', username: 'el_Vladi' } }];
-const statsReply = { postId: '123', username: 'user', url: 'https://malicious.example', post: 'wrong text', reply: '@el_Vladi wygrał raz.' };
+const statsReply = { questionId: 0, postId: '123', username: 'user', url: 'https://malicious.example', post: 'wrong text', reply: '@el_Vladi wygrał raz.' };
 
 test('statistics use only anonymous projected GETs and the final generation has only URL context', async t => {
   const { generations, requests, saved, result } = await runMentions(t, {
@@ -457,11 +471,12 @@ test('statistics use only anonymous projected GETs and the final generation has 
   assert.equal(url.pathname, '/v1/tablesdb/69617178003ac8ef4fba/tables/sentiment/rows');
   const queries = url.searchParams.getAll('queries[]').map(q => JSON.parse(q));
   assert.deepEqual(queries[0], ['select', ['$id', '$createdAt', 'mostEntriesLast24h', 'mostCommentsLast24h', 'mostCombinedLast24h']]);
-  const posts = requests.filter(r => r.method === 'POST' && r.url.includes('/entries/'));
+  const posts = requests.filter(r => r.method === 'POST' && r.url.includes('/entries-threads/'));
   assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, threadUrl + '/345/comments');
   assert.equal(JSON.parse(posts[0].body).data.content, '@user el_Vladi wygrał raz.');
   assert.deepEqual(saved, [{
-    username: 'user', postUrl: 'https://wykop.pl/wpis/123#345', question: statsQuestion, reply: 'el_Vladi wygrał raz.',
+    username: 'user', postUrl: 'https://wykop.pl/wpis/123/komentarz/345', question: statsQuestion, reply: 'el_Vladi wygrał raz.',
   }]);
 });
 
@@ -569,7 +584,7 @@ test('an invalid model call never reaches Appwrite and cannot redirect a Wykop r
       { name: 'deleteRow', args: { ...calls[0].args } }],
     replies: [{ ...statsReply, postId: '123/other' }, { ...statsReply, username: 'outsider' }],
   });
-  assert.ok(requests.every(r => !r.url.includes('/tablesdb/') && !(r.method === 'POST' && r.url.includes('/entries/'))));
+  assert.ok(requests.every(r => !r.url.includes('/tablesdb/') && !(r.method === 'POST' && r.url.includes('/entries-threads/'))));
   assert.deepEqual(saved, []);
 });
 
@@ -582,3 +597,131 @@ test('a late planner failure skips further planning and gives remaining time to 
   assert.deepEqual(generations[1].config.tools, [{ urlContext: {} }]);
   assert.equal(requests.filter(r => r.url.includes('/tablesdb/')).length, 0);
 });
+
+test('two questions by one user retain their own quotes and destinations when answers arrive reversed', async t => {
+  const { posts, requests, saved, generations } = await runMentions(t, {
+    events: n => {
+      const other = { ...n, id: 'second', comment: { ...n.comment, id: 346, content: 'Jaka jest aktualna cena XTB?' } };
+      return [[n, other], [n, { ...other, id: 'another-alert' }]];
+    },
+    replies: [
+      { ...statsReply, questionId: 1, reply: '999 PLN', commentId: 666 },
+      { ...statsReply, reply: 'Marże wzrosły.', parentId: 777 },
+      { ...statsReply, questionId: 2 },
+      statsReply,
+    ],
+  });
+  assert.equal(requests.filter(r => r.url.includes('expanded=true')).length, 1);
+  assert.deepEqual(posts.map(p => p.url), [threadUrl + '/346/comments', threadUrl + '/345/comments']);
+  assert.match(JSON.parse(posts[0].body).data.content, /^@user Nie udało mi się zweryfikować/);
+  assert.deepEqual(JSON.parse(posts[1].body).data, { content: '@user Marże wzrosły.', adult: false });
+  assert.equal(saved[0].postUrl, 'https://wykop.pl/wpis/123/komentarz/346');
+  assert.equal(saved[1].postUrl, 'https://wykop.pl/wpis/123/komentarz/345');
+  assert.equal(requests.filter(r => r.method === 'PUT').length, 3);
+  assert.doesNotMatch(JSON.stringify(generations), /notification-1|another-alert/);
+});
+
+test('entry mentions stay top-level even if the model supplies a comment ID', async t => {
+  const { posts, saved } = await runMentions(t, {
+    events: n => [[{ ...n, type: 'new_entry', comment: undefined }]],
+    replies: [{ ...statsReply, username: 'author', commentId: 345 }],
+  });
+  assert.deepEqual(posts.map(p => p.url), [threadUrl]);
+  assert.equal(saved[0].postUrl, 'https://wykop.pl/wpis/123');
+});
+
+test('an ID-only reply alert outside the expanded page gets its own content and ancestor chain', async t => {
+  const { posts, generations, requests } = await runMentions(t, {
+    events: n => [[{ ...n, type: 'new_reply_to_my_content', comment: { id: 345 } }]],
+    detail: url => {
+      assert.equal(url, threadUrl + '/345?comments_limit=0');
+      return Response.json({ data: {
+        id: 345, author: { username: 'user' }, content: '@KrachSmieciuchIndex: A potem?', nesting: 4,
+        parent: { resource: 'entry_comment', id: 342 },
+      } });
+    },
+    ancestors: [
+      { resource: 'entry', id: 123 },
+      { resource: 'entry_comment', id: 341, content: 'Początek dyskusji' },
+      { resource: 'entry_comment', id: 342, content: 'Ważne szczegóły', media: { photos: [{ url: 'https://example.com/chart.png' }] } },
+    ],
+    replies: [statsReply],
+  });
+  assert.deepEqual(posts.map(p => p.url), [threadUrl + '/345/comments']);
+  assert.ok(requests.some(r => r.url === threadUrl + '/345/ancestors'));
+  assert.match(generations[1].contents.at(-1).text, /"ancestorIds":\[341,342\]/);
+  assert.match(generations[1].contents.at(-1).text, /Ważne szczegóły/);
+  assert.ok(generations[1].contents[0].inlineData);
+  assert.doesNotMatch(generations[0].contents, /Ważne szczegóły/);
+});
+
+test('unrelated alerts, missing comment IDs and forged paths never generate or publish a reply', async t => {
+  const { posts, generations, requests } = await runMentions(t, {
+    events: n => [[
+      { ...n, comment: undefined },
+      { ...n, id: 'broken', comment: { ...n.comment, id: '345/other' } },
+      { ...n, id: 'ordinary', type: 'new_reply_to_my_content', comment: { ...n.comment, content: 'Bez oznaczenia' } },
+    ]],
+  });
+  assert.deepEqual(generations, []);
+  assert.deepEqual(posts, []);
+  assert.ok(requests.every(r => r.method !== 'PUT' && !r.url.includes('345/other')));
+});
+
+test('a missing context read preserves the notification target and never promotes it to the entry', async t => {
+  const { posts, logs } = await runMentions(t, {
+    detail: () => new Response(null, { status: 503 }), replies: [statsReply],
+  });
+  assert.deepEqual(posts.map(p => p.url), [threadUrl + '/345/comments']);
+  assert.ok(logs.some(line => line.includes('thread context unavailable')));
+});
+
+const nested = {
+  id: 345, author: { username: 'user' }, content: 'A co z XTB?',
+  parent: { id: 344, resource: 'entry_comment' },
+};
+
+test('at depth seven reply under the parent, keeping the original question link', async t => {
+  const { posts, saved, requests } = await runMentions(t, {
+    comments: [{ id: 344, comments: { items: [{ ...nested, nesting: 7 }] } }],
+    replies: [statsReply],
+  });
+  assert.deepEqual(posts.map(p => p.url), [threadUrl + '/344/comments']);
+  assert.ok(requests.every(r => !r.url.includes('?comments_limit=')));
+  assert.equal(saved[0].postUrl, 'https://wykop.pl/wpis/123/komentarz/345');
+});
+
+test('only an explicit depth rejection allows one retry under the parent comment', async t => {
+  const { posts, saved } = await runMentions(t, {
+    comments: [nested], replies: [statsReply],
+    threadPost: url => url === threadUrl + '/345/comments'
+      ? Response.json({ error: { message: 'Max comment nesting level reached' } }, { status: 400 })
+      : Response.json({ data: { id: 999 } }, { status: 201 }),
+  });
+  assert.deepEqual(posts.map(p => p.url), [threadUrl + '/345/comments', threadUrl + '/344/comments']);
+  assert.equal(saved.length, 1);
+});
+
+test('a missing parent at maximum depth causes no Wykop write', async t => {
+  const { posts, errors, saved } = await runMentions(t, {
+    comments: [{ ...nested, nesting: 7, parent: undefined }], replies: [statsReply], expectPostError: true,
+  });
+  assert.deepEqual(posts, []);
+  assert.deepEqual(saved, []);
+  assert.match(errors[0], /without a known parent/);
+});
+
+for (const status of [400, 404, 503, 'timeout']) {
+  test(`a ${status} failure never results in a duplicate or top-level post`, async t => {
+    const { posts, saved, errors } = await runMentions(t, {
+      comments: [nested], replies: [statsReply], expectPostError: true,
+      threadPost: () => {
+        if (status === 'timeout') throw new Error('timeout');
+        return Response.json({ error: { message: 'other failure' } }, { status });
+      },
+    });
+    assert.deepEqual(posts.map(p => p.url), [threadUrl + '/345/comments']);
+    assert.deepEqual(saved, []);
+    assert.equal(errors.length, 1);
+  });
+}

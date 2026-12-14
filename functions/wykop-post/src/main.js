@@ -4,15 +4,14 @@ import { fetchEarnings, formatEarningsLine } from './earnings.js';
 import { earningsData, earningsResultsHeading, publishEarnings, readEarnings, saveEarnings } from './earnings-publishing.js';
 import { backfillPublishedEarnings } from './earnings-backfill.js';
 import { bindReplies, parseRepliesResponse } from './ai-response.js';
+import { loadMentions, postMention } from './wykop-threads.js';
 import { addMentionStats } from './mention-tools.js';
 import { readPublicHistory } from './public-history.js';
 import {
-  applyCurrentQuoteGuard,
   buildSearchQuery,
   extractTickerFromSearchResults,
   isCurrentPriceQuestion,
   parseYahooChartQuote,
-  parseComment,
 } from './utils.js';
 
 // Appwrite resource IDs
@@ -406,76 +405,15 @@ export default async ({ req, res, log: baseLog, error }) => {
       const notificationDate = new Date(notification.created_at.replace(' ', 'T') + 'Z');
       const notificationTimeUTC = notificationDate.getTime() - polandOffset;
       if (notificationTimeUTC < oneHourAgo.getTime()) return false;
-      if (notification.type !== 'new_comment_in_entry' && notification.type !== 'new_entry') return false;
+      if (!['new_comment_in_entry', 'new_entry', 'new_reply_to_my_content'].includes(notification.type)) return false;
       if (notification.read > 0) return false;
-      // if (notification.entry?.author?.username === 'KrachSmieciuchIndex') return false;
       if (!notification.entry?.tags?.some(tag => tag === 'gielda')) return false;
       return true;
     });
 
-    // Fetch full discussion for each unique entry
-    const uniqueEntryIds = [...new Set(filteredNotifications.map(n => n.entry.id))];
-    
-    const commentsResponses = await Promise.all(
-      uniqueEntryIds.map(entryId =>
-        fetch(`https://wykop.pl/api/v3/entries/${entryId}/comments?page=1&limit=50`, {
-          method: 'GET',
-          headers: {
-            'accept': 'application/json',
-            'Authorization': `Bearer ${wykopToken}`
-          }
-        })
-      )
-    );
-
-    const commentsData = await Promise.all(commentsResponses.map(r => r.json()));
-    
-    // Create a map of entry ID to comments
-    const entryCommentsMap = {};
-    uniqueEntryIds.forEach((entryId, index) => {
-      entryCommentsMap[entryId] = commentsData[index].data || [];
-    });
-
-    const notificationIds = [];
-
-    // Parse notification entries with full comments
-    const parsedNotifications = filteredNotifications.map(notification => {
-      const entry = notification.entry;
-      const fullComments = entryCommentsMap[entry.id] || [];
-      
-      // Determine which content triggered the notification
-      let questionToAnswer = null;
-      let replyToUsername = null;
-      
-      if (notification.type === 'new_entry') {
-        // The entry itself mentioned the bot
-        questionToAnswer = entry.content;
-        replyToUsername = entry.author.username;
-      } else if (notification.type === 'new_comment_in_entry' && notification.comment) {
-        // A specific comment mentioned the bot
-        questionToAnswer = notification.comment.content;
-        replyToUsername = notification.comment.author.username;
-      }
-
-      notificationIds.push(notification.id);
-      
-      return {
-        questionToAnswer: questionToAnswer,
-        commentId: notification.comment?.id ?? null,
-        replyToUsername: replyToUsername,
-        post: {
-          id: entry.id,
-          url: `https://wykop.pl/wpis/${entry.id}`,
-          username: entry.author.username,
-          created_at: entry.created_at,
-          votes: entry.votes.up,
-          content: entry.content,
-          photo_url: entry.media?.photo?.url || null,
-          embed_url: entry.media?.embed?.url || null,
-        },
-        comments: fullComments.map(comment => parseComment(comment, entry.id))
-      };
-    });
+    const mentions = await loadMentions(filteredNotifications, wykopToken, log);
+    const notificationIds = mentions.flatMap(m => m.ids);
+    const parsedNotifications = mentions.map(({ mention }, questionId) => ({ questionId, ...mention }));
 
     log(`Got ${parsedNotifications.length} unread notifications from the last hour.`);
 
@@ -520,17 +458,16 @@ export default async ({ req, res, log: baseLog, error }) => {
       
       Odpowiedz w nastepujacym formacie JSON (flat array):
       [
-        {"postId": "skopiuj wartosc z post.id", "username": "skopiuj wartosc z replyToUsername", "url": "link do wpisu lub komentarza ktory zawiera pytanie", "post": "tekst z pola questionToAnswer (jezeli jest dluzszy niz 300 znakow, uzyj streszczenia, chyba ze jest kilka pytan tego samego autora w jednym wpisie)", "reply": "twoja odpowiedz"},
-        {"postId": "skopiuj wartosc z post.id", "username": "skopiuj wartosc z replyToUsername", "url": "link do wpisu lub komentarza ktory zawiera pytanie", "post": "tekst z pola questionToAnswer (jezeli jest dluzszy niz 300 znakow, uzyj streszczenia, chyba ze jest kilka pytan tego samego autora w jednym wpisie)", "reply": "twoja odpowiedz"}
+        {"questionId": 0, "postId": "skopiuj post.id", "username": "skopiuj replyToUsername", "reply": "twoja odpowiedz"}
       ]
-      
+
       WAZNE:
-      - Pole "postId" MUSI byc rowne wartosci "post.id" z danych wejsciowych - to jest ID wpisu (entry), NIE komentarza.
-      - Pole "username" MUSI byc rowne wartosci "replyToUsername" z danych wejsciowych.
-      - Przy kilku pytaniach tej samej osoby w jednym wpisie skopiuj "questionToAnswer" do "post" bez skracania.
+      - Skopiuj liczbe questionId z wlasciwego pytania. Kazdy questionId moze wystapic tylko raz.
+      - Skopiuj post.id do postId i replyToUsername do username z tego samego pytania.
+      - W pierwszej kolejnosci uwzglednij komentarze z ancestorIds (od poczatku watku do rodzica pytania), a nie poboczne dyskusje.
       - Odpowiadaj TYLKO na tekst z pola questionToAnswer, ale uzyj pola post i comments dla kontekstu.
       - Dlugosc odpowiedzi na kazde z pytan (pole "reply") nie moze przekroczyc 800 znakow.
-      - Wszystkie pola (postId, username, url, post, reply) sa wymagane w kazdym obiekcie.
+      - Wszystkie pola (questionId, postId, username, reply) sa wymagane w kazdym obiekcie.
       - Jezeli nie ma pytan do odpowiedzi, zwroc pusta tablice [].
       - XTB w tagowym slangu to Szczur, Orlen to Olejorz, a Microsoft to Okniorz.
       - Przy pytaniach o konkretna spolke, cene, target, wyniki, wycene albo "co myslisz o X", opieraj sie na aktualnych danych.
@@ -580,61 +517,38 @@ export default async ({ req, res, log: baseLog, error }) => {
         contents: mentionsContents, config: { systemInstruction, tools: [{ urlContext: {} }] },
       });
       mentionsResult = bindReplies(replies, parsedNotifications);
-
-      mentionsResult = applyCurrentQuoteGuard(mentionsResult, parsedNotifications);
     }
 
     // --- POST TO WYKOP AND SAVE TO DATABASE SECTION ---
 
     for (const replyObj of mentionsResult) {
       try {
-          log(`Posting a reply in entry ID ${replyObj.postId} for user ${replyObj.username}`);
+        log(`Posting a reply to ${replyObj.url} for user ${replyObj.username}`);
+        const postContent = `@${replyObj.username} ${replyObj.reply}`;
+        const target = mentions[replyObj.questionId].target;
+        const postedId = await postMention(target, postContent, wykopToken, log);
+        log(`Successfully posted to Wykop, comment ID: ${postedId}`);
 
-          const postContent = `@${replyObj.username} ${replyObj.reply}`;
+        try {
+          log(`Saving reply to database`);
 
-          const postResponse = await fetch(`https://wykop.pl/api/v3/entries/${replyObj.postId}/comments`, {
-            method: 'POST',
-            headers: {
-              'accept': 'application/json',
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${wykopToken}`
-            },
-            body: JSON.stringify({
-              data: {
-                content: postContent,
-                adult: false
-              }
-            })
+          const dbResult = await tablesDB.createRow({
+            databaseId: DATABASE_ID,
+            tableId: REPLIES_COLLECTION,
+            rowId: sdk.ID.unique(),
+            data: {
+              postUrl: replyObj.url,
+              question: replyObj.post,
+              reply: replyObj.reply,
+              username: replyObj.username
+            }
           });
-
-          if (!postResponse.ok) {
-            const errorText = await postResponse.text();
-            throw new Error(`Failed to post to Wykop: ${postResponse.status} ${errorText}`);
-          }
-
-          const postResult = await postResponse.json();
-          log(`Successfully posted to Wykop, comment ID: ${postResult.data.id}`);
-
-          try {
-            log(`Saving reply to database`);
-
-            const dbResult = await tablesDB.createRow({
-              databaseId: DATABASE_ID,
-              tableId: REPLIES_COLLECTION,
-              rowId: sdk.ID.unique(),
-              data: {
-                postUrl: replyObj.url,
-                question: replyObj.post,
-                reply: replyObj.reply,
-                username: replyObj.username
-              }
-            });
-            log(`Database entry added: ${dbResult.$id}`);
-          } catch (dbError) {
-            error(`Failed to save reply to database: ${dbError.message}`);
-          }
-        } catch (postError) {
-          error(`Failed to process reply for ${replyObj.username}: ${postError.message}`);
+          log(`Database entry added: ${dbResult.$id}`);
+        } catch (dbError) {
+          error(`Failed to save reply to database: ${dbError.message}`);
+        }
+      } catch (postError) {
+        error(`Failed to process reply for ${replyObj.username} at ${replyObj.url}: ${postError.message}`);
       }
     }
 
@@ -643,7 +557,7 @@ export default async ({ req, res, log: baseLog, error }) => {
       log(`Marking ${notificationIds.length} notifications as read...`);
       await Promise.all(notificationIds.map(async notificationId => {
         try {
-          const markReadResponse = await fetch(`https://wykop.pl/api/v3/notifications/entries/${notificationId}`, {
+          const markReadResponse = await fetch(`https://wykop.pl/api/v3/notifications/entries/${encodeURIComponent(notificationId)}`, {
             method: 'PUT',
             headers: {
               'accept': 'application/json',

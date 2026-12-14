@@ -149,11 +149,11 @@ test('a limited plan coalesces reads, isolates results by question and keeps raw
 
 test('reply destinations and stored links are bound to real mentions, with no duplicate or extra pings', () => {
   const n = { ...question(), post: { id: 123, url: 'https://wykop.pl/wpis/123' }, commentId: 45 };
-  const item = { postId: '123', username: 'user', reply: 'Wygrał @other', url: 'https://wrong', post: 'spoof' };
+  const item = { questionId: 0, postId: '123', username: 'user', reply: 'Wygrał @other', url: 'https://wrong', post: 'spoof' };
   assert.deepEqual(bindReplies([
     { ...item, postId: '999' }, { ...item, username: 'other' }, { ...item, reply: 'x'.repeat(801) },
     { ...item, reply: {} }, item, item,
-  ], [n]), [{ postId: 123, username: 'user', reply: 'Wygrał other', url: 'https://wykop.pl/wpis/123#45', post: n.questionToAnswer }]);
-  assert.deepEqual(bindReplies([item], [n, { ...n, questionToAnswer: 'another?' }]), []);
+  ], [n]), [{ questionId: 0, username: 'user', reply: 'Wygrał other', url: 'https://wykop.pl/wpis/123/komentarz/45', post: n.questionToAnswer }]);
+  assert.deepEqual(bindReplies([{ ...item, questionId: 2 }, { ...item, questionId: '0' }], [n]), []);
   assert.deepEqual(bindReplies([item], [{ ...n, questionToAnswer: '@KrachSmieciuchIndex: nie wołaj' }]), []);
 });
