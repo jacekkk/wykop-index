@@ -24,7 +24,7 @@ function leaders(text) {
   return new Set(name.split(',').map(handle).filter(Boolean));
 }
 
-function activity(days, { username, category }) {
+function countLeaders(days) {
   const totals = Object.fromEntries(categories.map(key => [key, 0]));
   const counts = Object.fromEntries(categories.map(key => [key, new Map()]));
   for (const row of days) {
@@ -41,6 +41,11 @@ function activity(days, { username, category }) {
       for (const user of names) counts[key].set(user, (counts[key].get(user) ?? 0) + 1);
     }
   }
+  return { totals, counts };
+}
+
+function activity(days, { username, category }) {
+  const { totals, counts } = countLeaders(days);
   if (username) {
     const user = handle(username);
     return {
@@ -54,6 +59,48 @@ function activity(days, { username, category }) {
     leaders: ranking.slice(0, 10).map(([user, daysInFirstPlace]) => ({ user, daysInFirstPlace })),
     moreTiedAtCutoff: ranking.length > 10 && ranking[9][1] === ranking[10][1],
   };
+}
+
+// Only the daily winners are archived. Compare their frequency using each
+// period's own denominator, including people present in just one period.
+function compareUserActivity(days, { category, username, from, to, compareFrom, compareTo }) {
+  const period = (start, end) => {
+    const { totals, counts } = countLeaders(days.filter(d => start <= d.date && d.date <= end));
+    return {
+      coverage: { from: start, to: end, rankedDays: totals[category] },
+      wins: counts[category],
+    };
+  };
+  const earlier = period(from, to);
+  const later = period(compareFrom, compareTo);
+  const first = earlier.coverage, second = later.coverage;
+  const result = { category, measure: 'shareOfRankedDaysInFirstPlace', first, second };
+  if (!first.rankedDays || !second.rankedDays) return { ...result, comparable: false };
+
+  const denominator = first.rankedDays * second.rankedDays;
+  function change(user) {
+    const firstWins = earlier.wins.get(user) ?? 0;
+    const secondWins = later.wins.get(user) ?? 0;
+    // Keep a common denominator until after sorting and checking ties.
+    return { user, firstWins, secondWins, delta: secondWins * first.rankedDays - firstWins * second.rankedDays };
+  }
+  const format = ({ user, firstWins, secondWins, delta }) => ({
+    user, firstWins, secondWins, changePercentagePoints: Number((100 * delta / denominator).toFixed(2)),
+  });
+  if (username) return { ...result, comparable: true, individual: format(change(handle(username))) };
+
+  const users = new Set([...earlier.wins.keys(), ...later.wins.keys()]);
+  const changes = [...users].map(change);
+  function top(sign) {
+    const sorted = changes.filter(c => sign * c.delta > 0)
+      .sort((a, b) => sign * (b.delta - a.delta) || a.user.localeCompare(b.user));
+    return {
+      users: sorted.slice(0, 5).map(format),
+      tiedForFirst: sorted.filter(c => c.delta === sorted[0].delta).length,
+      moreTiedAtCutoff: sorted.length > 5 && sorted[4].delta === sorted[5].delta,
+    };
+  }
+  return { ...result, comparable: true, declines: top(-1), gains: top(1) };
 }
 
 function sentiment(rows, { below, above }, extremes) {
@@ -143,6 +190,7 @@ export function summarize(name, args, rows) {
     case 'getActivityTrends': return activityTrends(daily, args.metric);
     case 'compareMetrics': return compareMetrics(daily, args);
     case 'getSentimentHistory': return sentiment(daily, args, false);
+    case 'compareUserActivity': return compareUserActivity(daily, args);
     case 'getUserStats':
     case 'getActivityLeaderboard': return activity(daily, args);
     case 'getTopicTrends': return topics(daily, args.topic);

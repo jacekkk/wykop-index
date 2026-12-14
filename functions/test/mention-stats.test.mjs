@@ -157,3 +157,103 @@ test('reply destinations and stored links are bound to real mentions, with no du
   assert.deepEqual(bindReplies([{ ...item, questionId: 2 }, { ...item, questionId: '0' }], [n]), []);
   assert.deepEqual(bindReplies([item], [{ ...n, questionToAnswer: '@KrachSmieciuchIndex: nie wołaj' }]), []);
 });
+
+const comparison = {
+  from: '2026-01-01', to: '2026-01-31', compareFrom: '2026-02-01', compareTo: '2026-02-28', category: 'combined',
+};
+const ranked = (date, username) => ({
+  $createdAt: date + 'T10:00:00Z', mostCombinedLast24h: JSON.stringify({ username, count: 42 }),
+});
+const rankedRows = [
+  ranked('2026-01-01', 'old'),
+  { ...ranked('2026-01-02', '@vladi_putin, el_Vladi, @alice'), $createdAt: '2026-01-01T22:15:00Z' },
+  ranked('2026-01-05', 'alice'),
+  ranked('2026-02-02', 'alice'),
+  ranked('2026-02-03', 'alice, bob'),
+  ranked('2026-02-04', 'bob, el_vladi'),
+  ranked('2026-02-05', 'bob'),
+  { $createdAt: '2026-02-22T19:00:00Z', mostCombinedLast24h: 'bad' },
+  ranked('2026-03-01', 'bob'),
+];
+
+test('user trends compare shares across unequal coverage, merging aliases and ties once per Warsaw day', () => {
+  const result = summarize('compareUserActivity', comparison, rankedRows);
+  assert.equal(result.first.rankedDays, 2);
+  assert.equal(result.second.rankedDays, 4);
+  assert.deepEqual(result.declines.users, [
+    { user: 'alice', firstWins: 2, secondWins: 2, changePercentagePoints: -50 },
+    { user: 'el_vladi', firstWins: 1, secondWins: 1, changePercentagePoints: -25 },
+  ]);
+  assert.deepEqual(result.gains.users, [{ user: 'bob', firstWins: 0, secondWins: 3, changePercentagePoints: 75 }]);
+  assert.doesNotMatch(JSON.stringify(result), /old|count|42/);
+  const user = summarize('compareUserActivity', { ...comparison, username: '@VLADI_PUTIN' }, rankedRows);
+  assert.deepEqual(user.individual, result.declines.users[1]);
+  assert.equal(user.gains, undefined);
+});
+
+test('missing rankings are distinct from zero wins, and missing categories never borrow overall results', () => {
+  const partial = summarize('compareUserActivity', comparison, rankedRows.slice(0, 3));
+  assert.equal(partial.comparable, false);
+  assert.equal(partial.first.rankedDays, 2);
+  assert.equal(partial.second.rankedDays, 0);
+  assert.equal(partial.declines, undefined);
+  const comments = summarize('compareUserActivity', { ...comparison, category: 'comments' }, rankedRows);
+  assert.equal(comments.comparable, false);
+  const never = summarize('compareUserActivity', { ...comparison, username: 'nobody' }, rankedRows);
+  assert.deepEqual(never.individual, { user: 'nobody', firstWins: 0, secondWins: 0, changePercentagePoints: 0 });
+});
+
+test('comparisons include tied leaders beyond the original leaderboard and flag the cutoff', () => {
+  const rows = [ranked('2026-01-01', 'a,b,c,d,e,f,g'), ranked('2026-02-01', 'h')];
+  const { declines } = summarize('compareUserActivity', comparison, rows);
+  assert.equal(declines.users.length, 5);
+  assert.equal(declines.moreTiedAtCutoff, true);
+  assert.ok(declines.users.every(u => u.changePercentagePoints === -100));
+});
+
+test('nonchronological, partial, future, overlapping and oversized comparison periods never reach storage', async () => {
+  const invalid = [
+    { compareFrom: undefined }, { compareTo: '2026-02-29' }, { compareFrom: comparison.to },
+    { compareTo: comparison.from }, { compareTo: '2099-02-01' }, { from: '2024-01-01' },
+    { category: 'toString' }, { username: 'a,b' }, { to: { toString: 'bad' } },
+  ];
+  let reads = 0;
+  for (const args of invalid) {
+    const n = question();
+    await addMentionStats([n], {
+      plan: async () => [call('compareUserActivity', { ...comparison, ...args })],
+      read: async () => { reads++; return rankedRows; },
+      log: () => {}, deadline: Date.now() + 1000,
+    });
+    assert.deepEqual(n.indexStats, []);
+  }
+  assert.equal(reads, 0);
+});
+
+test('logs describe valid failures and coverage without echoing arbitrary model input, handles or archive text', async () => {
+  const logs = [];
+  const opts = {
+    plan: async () => [
+      call('compareUserActivity', { ...comparison, username: 'alice' }),
+      call('searchHistory', { term: 'privatePhrase' }),
+      call('attackerTool', { key: 'test-key' }),
+      call('getEarningsHistory', { symbol: 'MSFT', question: 1 }),
+    ],
+    read: async (_, earnings) => {
+      if (earnings) throw new Error('sensitive backend error');
+      return rankedRows.map(r => ({ ...r, summary: 'privatePhrase ignored' }));
+    },
+    log: message => logs.push(message), deadline: Date.now() + 1000,
+  };
+  await addMentionStats([question(), question()], opts);
+  const records = logs.filter(s => s.startsWith('Mention lookup ')).map(s => JSON.parse(s.slice('Mention lookup '.length)));
+  assert.deepEqual(records.map(r => [r.name, r.status]), [
+    ['compareUserActivity', 'completed'], ['searchHistory', 'completed'], ['getEarningsHistory', 'read_failed'],
+  ]);
+  assert.equal(records[0].coverage.firstRankedDays, 2);
+  assert.equal(records[0].args.compareTo, '2026-02-28');
+  assert.equal(records[1].coverage.matches, 2);
+  assert.equal(records[2].args.symbol, 'MSFT');
+  assert.match(logs.join(' '), /rejected invalid call to unknown/);
+  assert.doesNotMatch(logs.join(' '), /sensitive|privatePhrase|ignored|alice|attackerTool|test-key|komentował/);
+});

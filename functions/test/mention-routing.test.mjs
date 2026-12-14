@@ -453,7 +453,7 @@ test('statistics use only anonymous projected GETs and the final generation has 
   assert.equal(result.status, 204);
   assert.equal(generations.length, 2);
   const [plan, final] = generations;
-  assert.equal(plan.config.tools[0].functionDeclarations.length, 12);
+  assert.equal(plan.config.tools[0].functionDeclarations.length, 13);
   assert.equal(plan.config.httpOptions.timeout, 10_000);
   assert.doesNotMatch(plan.contents, /malicious comment|example.com|test-appwrite/);
   assert.deepEqual(final.config.tools, [{ urlContext: {} }]);
@@ -725,3 +725,53 @@ for (const status of [400, 404, 503, 'timeout']) {
     assert.equal(errors.length, 1);
   });
 }
+
+test('a bear-market question uses two complete 30-day windows and cannot assert silence or losses', async t => {
+  const rows = ['2026-09-19', '2026-10-18', '2026-10-19', '2026-11-17'].map((date, i) => ({
+    $createdAt: date + 'T12:00:00Z', mostCombinedLast24h: JSON.stringify({ username: i < 2 ? 'alice' : 'bob' }),
+  }));
+  const { generations, requests, saved, logs, posts } = await runMentions(t, {
+    question: '@kalerxx66: A czekaj zapytamy naszego mondrale @KrachSmieciuchIndex kto najbardziej zamilkł odkąd jest BESSA',
+    calls: [{ name: 'compareUserActivity', args: { question: 0, category: 'combined' } }],
+    statsResponse: () => Response.json({ rows }),
+    replies: [{ ...statsReply, reply: 'Bob przestał pisać, bo stracił pieniądze.' }],
+  });
+  const reads = requests.filter(r => r.url.includes('/tablesdb/'));
+  assert.equal(reads.length, 1);
+  assert.deepEqual(JSON.parse(new URL(reads[0].url).searchParams.get('queries[]')),
+    ['select', ['$id', '$createdAt', 'mostCombinedLast24h']]);
+  assert.equal(generations.length, 2);
+  assert.match(generations[0].config.systemInstruction, /kto zamilkł/);
+  assert.match(generations[1].config.systemInstruction, /Never infer silence/);
+  assert.match(generations[1].contents.at(-1).text, /"changePercentagePoints":-100/);
+  assert.match(saved[0].reply, /alice \(2\/2 → 0\/2\)/);
+  assert.match(saved[0].reply, /19\.09\.2026 .*18\.10\.2026 i 19\.10\.2026 .*17\.11\.2026/);
+  assert.doesNotMatch(saved[0].reply, /Bob|stracił|przestał|@/);
+  assert.equal(posts[0].url, threadUrl + '/345/comments');
+  assert.match(logs.join(' '), /"firstRankedDays":2,"secondRankedDays":2/);
+});
+
+test('a single leaderboard cannot establish who went quiet', async t => {
+  const { saved } = await runMentions(t, {
+    question: 'Kto zamilkł ostatnio?',
+    calls: [{ name: 'getActivityLeaderboard', args: { question: 0, category: 'posts', from: '2026-10-01', to: '2026-10-31' } }],
+    statsResponse: () => Response.json({ rows: [
+      { $createdAt: '2026-10-10T12:00:00Z', mostEntriesLast24h: '{"username":"alice"}' },
+    ] }),
+    replies: [{ ...statsReply, reply: 'alice zamilkła' }],
+  });
+  assert.match(saved[0].reply, /Brakuje mi porównania/);
+  assert.doesNotMatch(saved[0].reply, /alice/);
+});
+
+test('a suggested recap editor or model is not evidence of authorship', async t => {
+  const { generations, saved, logs } = await runMentions(t, {
+    events: n => [[{ ...n, entry: { ...n.entry, author: { username: 'KrachSmieciuchIndex' }, content: 'Nikt nie pytał, wszyscy dostali - podsumowanie 2026 roku na #gielda.' } }]],
+    question: '@KrachSmieciuchIndex: fajne, sam zmontowałeś czy Ci w całości Astra/Claude zmontował, jakie skille?',
+    replies: [{ ...statsReply, reply: 'Skille Claude’a poszły w ruch.' }],
+  });
+  assert.match(generations[1].config.systemInstruction, /suggestion in a question/);
+  assert.match(saved[0].reply, /Nie wiem, kto montował/);
+  assert.doesNotMatch(saved[0].reply, /Claude|Astra/);
+  assert.match(logs.join(' '), /no tools selected/);
+});

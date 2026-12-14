@@ -45,6 +45,7 @@ is required.
 | `getSentimentExtremes` | Minimum and maximum over all recorded readings, including intraday updates |
 | `getUserStats` | One handle's days in first place for posts, comments, combined activity and all three together |
 | `getActivityLeaderboard` | Up to ten leaders in one of those categories, with a flag for ties at the cutoff |
+| `compareUserActivity` | Change in the share of ranked days won by one user, or up to five biggest declines and gains |
 | `getTopicTrends` | Days an asset appeared among the three main topics, split by month |
 | `getEarningsHistory` | Up to eight dated reports for a ticker from posted results, with available EPS and revenue figures |
 | `getDailySummaries` | Latest three daily summaries with their index and top topics |
@@ -71,6 +72,37 @@ values and averages, never cumulative post or unique user totals. Missing
 calendar days break streaks. A correlation requires at least three matching
 days and variation in both metrics. A period comparison reports the second
 period's mean minus the first.
+
+### Comparing activity and explaining limits
+
+For “Kto ostatnio zamilkł?” the bot can compare how often each user led
+the ranking. Someone who led on 5 of 16 recorded days and then 2 of 22
+went from 31.25% to 9.09%, a drop of 22.16 percentage points. The archive
+cannot establish whether they stopped writing or why.
+
+`compareUserActivity` accepts posts, comments, combined activity or triple
+crowns. Provide two chronological, non-overlapping inclusive periods using
+`from`, `to`, `compareFrom` and `compareTo`. Omitting all dates compares the last
+two complete 30-day windows ending yesterday in Warsaw. An undated event
+such as a bear market has no known start date in the archive. Each window
+reports its own coverage. Without a usable ranking in both windows the
+comparison is unavailable. A user absent from a covered ranking has zero
+wins. Ties count and both aliases use the same handle.
+
+Gemini is instructed to separate facts from jokes and to avoid inventing
+personal financial circumstances, motives or production credits. The reply
+code also handles common Polish questions about who went quiet and who
+edited the bot's recap. These checks only cover specific phrasings.
+
+### Lookup logs
+
+Appwrite execution logs include a `Mention lookup` JSON record for each
+validated call. It contains the tool name, question number in the planning
+batch, dates, filters, outcome and relevant counts, including zero matches.
+Names, search phrases and free-text topics in these records are redacted.
+Raw questions, result text, credentials and backend error bodies are excluded.
+The planner logs empty selections, rejected calls and limits separately.
+A completed lookup can have insufficient coverage for a comparison.
 
 ### Access and cost
 

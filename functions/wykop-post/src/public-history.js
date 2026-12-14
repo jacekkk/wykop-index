@@ -10,9 +10,10 @@ export async function readPublicHistory(group, earnings, signal) {
   const columns = new Set(['$id', '$createdAt']);
   for (const { name, args } of group) {
     switch (name) {
+      case 'compareUserActivity':
       case 'getActivityLeaderboard':
       case 'getUserStats':
-        if (name === 'getActivityLeaderboard' && args.category !== 'tripleCrowns') {
+        if (name !== 'getUserStats' && args.category !== 'tripleCrowns') {
           columns.add(activityColumns[args.category]);
           break;
         }
