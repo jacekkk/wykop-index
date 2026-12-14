@@ -8,11 +8,17 @@ import test from 'node:test';
 const sentiment = { sentiment: '50', summary: 'Analiza nastrojów.', mostDiscussed: [], topQuotes: [] };
 const videoAnalysis = 'Analiza filmu Tomka.';
 const videoUrl = 'https://www.youtube.com/watch?v=test-video';
+const bullishGif = 'https://example.com/bullish.gif';
+const bearishGif = 'https://example.com/bearish.gif';
+const indicatorUrl = 'https://example.com/bucket/files/test-image/view?project=wykopindex';
 const stateKey = Symbol.for('wykop.index-routing-test');
 
 // Exercise the real entrypoint. All inference, Wykop writes, storage, and SDK
 // calls stay inside isolated stubs and an allowlisted fetch mock.
-async function runIndex(t, { sentimentFailures = [], videoFailures = [], backupKey = 'test-backup' } = {}) {
+async function runIndex(t, {
+  sentimentFailures = [], videoFailures = [], backupKey = 'test-backup', score = '50',
+  bullishGifUrl = '', bearishGifUrl = '', gifUploadStatus = 200, gifMimeType = 'image/gif',
+} = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-index-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of ['main.js', 'ai-provider.js', 'ai-response.js', 'utils.js']) {
@@ -71,7 +77,7 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [], backupK
     WYKOP_API_SECRET: 'test-wykop-secret', WYKOP_REFRESH_TOKEN: 'test-refresh',
     AI_PROVIDER: 'gemini', OPENROUTER_API_KEY: 'test-router', OPENROUTER_MODEL: 'test/sentiment:free',
     GEMINI_API_KEY: 'test-gemini', GEMINI_BACKUP_API_KEY: backupKey, GEMINI_MODEL: 'test-primary-model', GEMINI_FALLBACK_MODEL: 'test-fallback-model',
-    BULLISH_VIDEO_URLS: '', BEARISH_VIDEO_URLS: '',
+    BUCKET_URL: 'https://example.com/bucket', BULLISH_VIDEO_URLS: bullishGifUrl, BEARISH_VIDEO_URLS: bearishGifUrl,
   };
   const previousEnv = Object.fromEntries(Object.keys(fakeEnv).map(key => [key, process.env[key]]));
   Object.assign(process.env, fakeEnv);
@@ -91,7 +97,7 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [], backupK
       generations.push({ apiKey, ...request });
       const failure = (isVideo ? videoFailures : sentimentFailures)[generations.length - 1];
       if (failure) throw failure;
-      return { text: isVideo ? videoAnalysis : JSON.stringify(sentiment) };
+      return { text: isVideo ? videoAnalysis : JSON.stringify({ ...sentiment, sentiment: score }) };
     },
   };
   t.after(() => { delete globalThis[stateKey]; });
@@ -103,8 +109,13 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [], backupK
     if (['https://wykop.pl/api/v3/auth', 'https://wykop.pl/api/v3/refresh-token'].includes(url)) return Response.json({ data: { token: 'test-token' } });
     if (url === 'https://wykop.pl/api/v3/tags/gielda') return Response.json({ data: { followers: 100 } });
     if (url.startsWith('https://wykop.pl/api/v3/tags/gielda/stream?')) return Response.json({ data: [] });
-    if (url === 'https://wykop.pl/api/v3/media/photos?type=comments') return Response.json({ data: { key: 'test-photo' } });
-    if (url === 'https://wykop.pl/api/v3/entries') return Response.json({ data: { id: 999 } });
+    if (url === 'https://wykop.pl/api/v3/media/photos?type=comments') {
+      const photoUrl = JSON.parse(options.body).data.url;
+      if (photoUrl === indicatorUrl) return Response.json({ data: { key: 'test-photo', mime_type: 'image/png' } });
+      assert.ok([bullishGifUrl, bearishGifUrl].includes(photoUrl));
+      return Response.json({ data: { key: 'test-gif', mime_type: gifMimeType } }, { status: gifUploadStatus });
+    }
+    if (url === 'https://wykop.pl/api/v3/entries-threads') return Response.json({ data: { id: 999 } });
     if (url === 'https://wykop.pl/api/v3/entries/999/comments') return Response.json({ data: { id: 1000 } });
     assert.fail(`Unexpected request: ${options.method || 'GET'} ${url}`);
   });
@@ -117,9 +128,11 @@ async function runIndex(t, { sentimentFailures = [], videoFailures = [], backupK
   assert.equal(saved.length, 1);
   const routerRequests = requests.filter(({ url }) => url === 'https://openrouter.ai/api/v1/chat/completions');
   assert.equal(routerRequests.length, 0);
-  const posts = requests.filter(({ url, method }) => url === 'https://wykop.pl/api/v3/entries' && method === 'POST');
+  const posts = requests.filter(({ url, method }) => url === 'https://wykop.pl/api/v3/entries-threads' && method === 'POST');
   assert.equal(posts.length, 1, 'provider routing must not duplicate the index post');
-  return { sentimentGenerations, videoGenerations, saved: saved[0], errors, post: JSON.parse(posts[0].body).data };
+  const photoUrls = requests.filter(({ url }) => url === 'https://wykop.pl/api/v3/media/photos?type=comments')
+    .map(({ body }) => JSON.parse(body).data.url);
+  return { sentimentGenerations, videoGenerations, saved: saved[0], errors, photoUrls, post: JSON.parse(posts[0].body).data };
 }
 
 test('index uses Hydrogen sentiment with URL context and also sends Tomek video to Hydrogen', async t => {
@@ -141,6 +154,33 @@ test('index uses Hydrogen sentiment with URL context and also sends Tomek video 
   assert.equal(JSON.parse(result.saved.tomekAnalysis).analysis, videoAnalysis);
   assert.match(result.post.content, /Analiza filmu Tomka/);
 });
+
+for (const [score, gif] of [['39', bearishGif], ['61', bullishGif]]) {
+  test(`index attaches the indicator and the correct GIF for score ${score}`, async t => {
+    const { photoUrls, post, errors } = await runIndex(t, { score, bullishGifUrl: bullishGif, bearishGifUrl: bearishGif });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(photoUrls, [indicatorUrl, gif]);
+    assert.deepEqual(post.photos, ['test-photo', 'test-gif']);
+    assert.ok(!('embed' in post));
+    assert.ok(!('photo' in post));
+  });
+}
+
+test('neutral sentiment keeps the indicator as the only photo', async t => {
+  const { photoUrls, post, errors } = await runIndex(t, { bullishGifUrl: bullishGif, bearishGifUrl: bearishGif });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(photoUrls, [indicatorUrl]);
+  assert.deepEqual(post.photos, ['test-photo']);
+});
+
+for (const [options, error] of [[{ gifUploadStatus: 413 }, /HTTP 413/], [{ gifMimeType: 'image/jpeg' }, /Expected image\/gif/]]) {
+  test(`the daily post keeps the indicator when the GIF is unusable (${Object.values(options)[0]})`, async t => {
+    const { post, errors, saved } = await runIndex(t, { score: '61', bullishGifUrl: bullishGif, ...options });
+    assert.match(errors[0], error);
+    assert.deepEqual(post.photos, ['test-photo']);
+    assert.equal(saved.entryId, '999');
+  });
+}
 
 const hydrogen = 'gemini-4-hydrogen';
 const flash38 = 'gemini-3.8-flash';

@@ -36,6 +36,12 @@ Workflow **Deploy Appwrite functions** można też uruchomić ręcznie.
 Konfiguracja modeli Gemini dla sentymentu, odpowiedzi i filmów, obsługa
 wyszukiwania i multimediów oraz testy: [functions/AI_PROVIDERS.md](functions/AI_PROVIDERS.md).
 
+W zmiennych Appwrite funkcji `wykop-index` ustaw `BEARISH_VIDEO_URLS` i
+`BULLISH_VIDEO_URLS` na publiczne, bezpośrednie adresy plików GIF (maks. 10 MB
+na plik). Kilka adresów w jednej zmiennej rozdziel znakiem `|`. Zastąp linki
+do odtwarzaczy wideo adresami gotowych plików GIF. Funkcja dodaje wylosowany
+GIF jako drugi obraz po wskaźniku dla wyniku poniżej 40 lub powyżej 60.
+
 Osobne harmonogramy Cloudflare Workers dla indeksu i odpowiedzi (konfiguracja, testy i wdrożenie):
 [cloudflare/wykop-scheduler](cloudflare/wykop-scheduler/README.md).
 Harmonogramy GitHub Actions są wyłączone; uruchomienia ręczne pozostają dostępne.

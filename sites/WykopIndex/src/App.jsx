@@ -32,10 +32,17 @@ const formatUTCDate = (date) => {
   });
 };
 
-const VALID_PAGES = ['home', 'charts', 'answers', 'earnings'];
+const RECAP_PAGE = 'podsumowanie-roku';
+const PAGES = [
+  { id: 'home', label: 'Strona główna' },
+  { id: 'charts', label: 'Wykresy' },
+  { id: 'answers', label: 'Odpowiedzi' },
+  { id: 'earnings', label: 'Wyniki kwartalne' },
+  { id: RECAP_PAGE, label: 'Podsumowanie roku' },
+];
 const getPageFromHash = () => {
   const hash = window.location.hash.replace('#', '');
-  return VALID_PAGES.includes(hash) ? hash : 'home';
+  return PAGES.some(page => page.id === hash) ? hash : 'home';
 };
 
 function App() {
@@ -272,33 +279,38 @@ function App() {
   }, []);
 
   return (
-    <main className="flex flex-col items-center px-3 sm:px-4 py-2 md:py-5 min-h-screen bg-white">
+    <main className="flex flex-col items-center px-3 sm:px-4 min-h-screen bg-white">
       {/* Navigation */}
-      <nav className="w-full max-w-4xl mb-2 border-b border-[#EDEDF0]">
-        <div className="flex">
-          {[
-            { id: 'home', label: 'Strona główna' },
-            { id: 'charts', label: 'Wykresy' },
-            { id: 'answers', label: 'Odpowiedzi' },
-            { id: 'earnings', label: 'Wyniki kwartalne' },
-          ].map(({ id, label }) => (
-            <a
-              key={id}
-              href={`#${id}`}
-              className={`px-4 py-3 text-sm font-medium transition-colors border-b-2 -mb-px ${
-                currentPage === id
-                  ? 'border-[#FD366E] text-[#FD366E]'
-                  : 'border-transparent text-[#97979B] hover:text-[#2D2D31]'
-              }`}
-            >
-              {label}
-            </a>
-          ))}
-        </div>
-      </nav>
+      <div className={currentPage === RECAP_PAGE ? 'flex h-dvh min-h-[340px] w-full max-w-4xl flex-col py-2 md:py-5' : 'w-full max-w-4xl pt-2 md:pt-5'}>
+        <nav aria-label="Główna" className="w-full max-w-4xl shrink-0 mb-2 border-b border-[#EDEDF0]">
+          <div className="flex flex-wrap justify-center md:justify-start">
+            {PAGES.map(({ id, label }) => (
+              <a
+                key={id}
+                href={`#${id}`}
+                aria-current={currentPage === id ? 'page' : undefined}
+                className={`whitespace-nowrap px-2 py-2 text-[13px] sm:px-4 sm:py-3 sm:text-sm font-medium transition-colors border-b-2 -mb-px ${
+                  currentPage === id
+                    ? 'border-[#FD366E] text-[#FD366E]'
+                    : 'border-transparent text-[#97979B] hover:text-[#2D2D31]'
+                }`}
+              >
+                {label}
+              </a>
+            ))}
+          </div>
+        </nav>
+        {currentPage === RECAP_PAGE && (
+          <iframe
+            title="Podsumowanie roku 2026 – #gielda"
+            src="/podsumowanie-2026.html"
+            className="min-h-0 w-full flex-1 rounded-xl border-0 bg-[#111014]"
+          />
+        )}
+      </div>
 
       {/* Error Display */}
-      {error && (
+      {error && currentPage !== RECAP_PAGE && (
         <div className="w-full max-w-4xl mb-4 p-4 bg-red-50 border border-red-200 rounded-md">
           <p className="text-red-800 text-sm">{error}</p>
         </div>
@@ -658,7 +670,7 @@ function App() {
           )}
         </section>
       )}
-    <footer className="mt-8 border-t border-gray-200 py-6 w-full max-w-4xl">
+    <footer className="mb-2 md:mb-5 mt-8 border-t border-gray-200 py-6 w-full max-w-4xl">
       <div className="bg-amber-50 border border-amber-200 rounded-lg px-2 sm:px-3 py-4 text-center">
         <p className="text-[#2D2D31] font-medium whitespace-normal text-[clamp(10px,2.6vw,14px)] tracking-tight leading-snug sm:leading-relaxed">
           <span className="block sm:inline">☕ Jeżeli chciałbyś wesprzeć autora, możesz to zrobić tutaj:{' '}</span>

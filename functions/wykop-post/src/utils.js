@@ -46,6 +46,7 @@ export const formatEps = (val) => val != null ? val.toFixed(2) : 'N/A';
  */
 export const parseComment = (comment, entryId) => ({
   id: comment.id,
+  parentCommentId: comment.parent?.resource === 'entry_comment' ? comment.parent.id : null,
   url: `https://wykop.pl/wpis/${entryId}/komentarz/${comment.id}`,
   username: comment.author?.username,
   created_at: comment.created_at,
