@@ -291,7 +291,7 @@ test('schema discovery is local and describes only public logical fields', async
   await addMentionStats([n], {
     plan: async ({ config }) => {
       assert.deepEqual(config.tools[0].functionDeclarations.map(d => d.name),
-        ['describeDatabase', 'queryDatabase', 'aggregateDatabase']);
+        ['describeDatabase', 'queryDatabase', 'aggregateDatabase', 'resolveInstrument', 'getMarketData', 'getPriceHistory']);
       return [
         { name: 'describeDatabase', args: { question: 0 } },
         { name: 'describeDatabase', args: { table: 'earnings', question: 0 } },

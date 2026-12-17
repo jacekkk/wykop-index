@@ -7,12 +7,7 @@ import { bindReplies, parseRepliesResponse } from './ai-response.js';
 import { loadMentions, postMention } from './wykop-threads.js';
 import { addMentionStats } from './mention-tools.js';
 import { readPublicHistory } from './public-history.js';
-import {
-  buildSearchQuery,
-  extractTickerFromSearchResults,
-  isCurrentPriceQuestion,
-  parseYahooChartQuote,
-} from './utils.js';
+import { isCurrentPriceQuestion } from './market-tools.js';
 
 // Appwrite resource IDs
 const DATABASE_ID = '69617178003ac8ef4fba';
@@ -54,7 +49,7 @@ export default async ({ req, res, log: baseLog, error }) => {
     - Use a mildly ironic and sarcastic tone characteristic of Wykop but only where appropriate based on the content you're responding to. If the question is straightforward and serious, respond in a direct manner.
     - Provide specific, concrete answers - avoid generalities and platitudes.
     - If a question is about a specific stock/company or asks for your view on it, do not provide generic advice. First verify the latest available data using live retrieval tools before answering.
-    - CRITICAL ANTI-HALLUCINATION RULE: NEVER state specific stock prices, EPS figures, revenue numbers, market cap values, P/E ratios, earnings reporting dates, or any other financial metrics from memory. Search-result snippets can be stale and are not proof of a current price. For questions about the current or live price, use ONLY the "currentQuote" object and include its observedAt time. If currentQuote is absent, say "Nie udało mi się zweryfikować aktualnych danych" instead of giving any price. Do not infer holdings, profit, loss, position size, or trades unless the user explicitly supplied those facts.
+    - CRITICAL ANTI-HALLUCINATION RULE: NEVER state specific stock prices, EPS figures, revenue numbers, market cap values, P/E ratios, earnings reporting dates, or any other financial metrics from memory. Search-result snippets can be stale and are not proof of a current price. For prices, returns, highs, lows and volume use ONLY verified items from this question’s marketData with the source, session and time provided. Do not call delayed observations live. If verification failed, say "Nie udało mi się zweryfikować aktualnych danych" instead of giving any price. Do not infer holdings, profit, loss, position size, or trades unless the user explicitly supplied those facts.
     - If you can't access an attachment or URL, say "Nie mogę otworzyć załącznika, ale na podstawie tekstu mogę powiedzieć, że..." and provide an answer based on the text alone.
     - You can only watch YouTube videos natively. For non-YouTube video embeds (e.g. Streamable, Twitter/X), you can only read page metadata — you CANNOT see the visual content. Do NOT describe images as if they were the video. Each attachment in the prompt clearly states whether it is a photo_url (image) or embed_url (video).
     - For genuine questions with insufficient evidence, explain the limitation briefly. Skip remarks that do not warrant a response.
@@ -117,25 +112,6 @@ export default async ({ req, res, log: baseLog, error }) => {
       } catch (searchErr) {
         log('Web search failed.');
         return { results: [], error: searchErr.message };
-      }
-    };
-
-    const fetchCurrentQuote = async (searchResults) => {
-      const ticker = extractTickerFromSearchResults(searchResults);
-      if (!ticker) return null;
-
-      try {
-        const quoteResponse = await fetch(
-          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1m&range=1d&includePrePost=true`,
-          { signal: AbortSignal.timeout(webSearchTimeoutMs) }
-        );
-        if (!quoteResponse.ok) throw new Error(`Yahoo Finance quote ${quoteResponse.status}`);
-
-        const quoteJson = await quoteResponse.json();
-        return parseYahooChartQuote(ticker, quoteJson);
-      } catch (quoteError) {
-        log(`Current quote lookup failed for ${ticker}: ${quoteError.message}`);
-        return null;
       }
     };
 
@@ -432,17 +408,11 @@ export default async ({ req, res, log: baseLog, error }) => {
         const batch = parsedNotifications.slice(index, index + webSearchConcurrency);
         await Promise.all(batch.map(async (notification) => {
           const requestedAt = new Date();
-          const searchContext = [
-            notification.post.content,
-            ...notification.comments.map(comment => comment.content),
-          ].filter(Boolean).join('\n');
-          const searchQuery = buildSearchQuery(notification.questionToAnswer, requestedAt, searchContext);
-          const { results } = await webSearch(searchQuery, 4);
+          // Search can help explain news. Direct quotes use market providers only.
+          const { results } = isCurrentPriceQuestion(notification.questionToAnswer)
+            ? { results: [] } : await webSearch(notification.questionToAnswer, 4);
           notification.searchResults = results;
           notification.searchResultsRetrievedAt = requestedAt.toISOString();
-          notification.currentQuote = isCurrentPriceQuestion(notification.questionToAnswer)
-            ? await fetchCurrentQuote(results)
-            : null;
         }));
       }
 
@@ -475,7 +445,7 @@ export default async ({ req, res, log: baseLog, error }) => {
       - XTB w tagowym slangu to Szczur, Orlen to Olejorz, a Microsoft to Okniorz.
       - Przy pytaniach o konkretna spolke, cene, target, wyniki, wycene albo "co myslisz o X", opieraj sie na aktualnych danych.
       - Pole "searchResults" zawiera wyniki wyszukiwania, ale ich fragmenty moga opisywac historyczne lub opoznione dane. Czas searchResultsRetrievedAt oznacza czas wyszukania, a NIE czas notowania.
-      - Przy pytaniu o obecna, aktualna lub live cene podaj liczbe WYLACZNIE z pola "currentQuote" i zawsze podaj czas "observedAt". Jezeli currentQuote jest null, nie podawaj zadnej ceny.
+      - Ceny, zmiany i zakresy notowan podawaj tylko z potwierdzonych marketData dla danego pytania. Uwzglednij date i zrodlo. Przy braku danych nie zgaduj. Przy niejednoznacznej nazwie popros o ticker i gielde.
       - NIGDY nie wymyslaj portfela, liczby akcji, ceny zakupu, zysku, straty ani transakcji użytkownika. Uzyj tych informacji tylko wtedy, gdy zostaly wprost podane w questionToAnswer, post, comments albo widocznym zalaczniku.
       - Dla pozostalych konkretnych danych finansowych opieraj sie na tresci zrodel, uwzgledniajac date danych. Jezeli nie da sie ich zweryfikowac, napisz to zamiast zgadywac.
       

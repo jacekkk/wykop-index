@@ -36,7 +36,7 @@ one minute of the configured Appwrite timeout for publication and bookkeeping.
 
 Gemini can use exactly three read-only database tools. Their schema is local
 to `wykop-post`. The planner receives it with the questions and can request
-data immediately. The same tools cannot discover, read or write `replies`,
+data immediately. These tools cannot discover, read or write `replies`,
 `subscribers` or any other tables. The normal bot code still saves successful
 replies and manages subscriptions separately.
 
@@ -171,6 +171,81 @@ A completed lookup can have insufficient coverage for a comparison.
   the original notification for the destination, stored URL and question.
   Ambiguous matches, duplicate replies, opt-outs and oversized replies are skipped.
 
+## Market data in mention replies
+
+The same Gemini planning request offers three market tools alongside the
+three archive tools. A question can request two operations, for example
+one month of returns for each of AMD and Nvidia. Market lookups run in
+parallel with public archive reads. They share the four-operation batch
+limit and eight-second deadline. No extra model round trip is required.
+
+| Tool | What the function returns |
+| --- | --- |
+| `resolveInstrument` | Listing symbol, exchange code and currency or a request to clarify an ambiguous name |
+| `getMarketData` | Timestamped price, source and any verified session, change and volume |
+| `getPriceHistory` | Price return, period high and low, latest daily price and percentage below the high, with dates |
+
+Each request specifies the `question` number and a single `instrument` from
+that question. The bot handles common nicknames locally, including
+`szczur`, `olejorz` and `okniorz`. For other companies, Yahoo Finance search
+must identify an exact symbol or one unambiguous company match on a
+supported exchange. A search result's position cannot select the ticker.
+A user can clarify by supplying a ticker with a market suffix, e.g. `0992.HK`.
+Generic web snippets cannot establish a price.
+
+### Quote sources and freshness
+
+| Instrument | First source | Fallback when unavailable or older than five minutes |
+| --- | --- | --- |
+| US stocks and ETFs | Yahoo Finance | [Finnhub quote](https://finnhub.io/docs/api/quote) using the existing `FINNHUB_API_KEY` when available |
+| Warsaw listings, selected indices, FX pairs and futures | Yahoo Finance | TradingView for mapped instruments |
+| BTC, ETH, SOL and XRP in USD | Yahoo Finance | CoinGecko |
+| Explicit USDT pairs for those four assets | Binance | Unavailable if Binance fails. The bot never substitutes a USD quote |
+
+The bot checks timestamps, rejects prices older than five days or more
+than one minute in the future and prefers the newer valid observation.
+Quotes older than five minutes and delayed TradingView feeds are labelled
+as potentially delayed. The Warsaw time is the provider's observation or
+bar update, which may differ from the last trade. None of these feeds
+guarantees exchange real-time data. The source's terms and entitlements
+apply. The market tools do not use `FMP_API_KEY`.
+
+Yahoo quotes must match the requested symbol, currency, exchange and
+instrument type. Explicit US pre-market and after-hours questions use the
+last matching Yahoo session from five days of minute bars. A regular quote
+cannot fill a missing session. When available, the change is relative to
+the preceding regular close. Binance and CoinGecko report 24-hour changes.
+Volumes can be unavailable. The bot checks another Yahoo chart host if
+the primary host fails and there is no usable alternative.
+
+### Historical prices and safeguards
+
+`getPriceHistory` requires `period` chosen from `1w`, `1mo`, `3mo`, `6mo`,
+`ytd`, `1y`, `5y` or `max`. Both Yahoo chart hosts use explicit daily
+ranges. The return compares the close on or before the boundary with
+the latest daily bar, which can still be in progress. It excludes
+dividends. The function compares two returns only when their dates match.
+An all-time high requires daily data back to the provider's listing date.
+Incomplete, stale or downsampled series can produce an unavailable result.
+USDT history is unsupported.
+
+The function formats direct market answers in Polish from validated results.
+If Gemini skips a direct price lookup, the function can still recognize a
+known instrument in the question. For a bare follow-up like “Po ile teraz?”
+the bot can use one unambiguous known listing in the direct parent comment
+or, for a top-level question, the original post. It ignores sibling comments.
+Ambiguous or unavailable data cannot
+be replaced by a model-generated quote. Questions outside the supported
+patterns still depend on the planner recognizing the request. The reply
+must still pass the normal author, thread and question checks.
+
+Identical provider requests share one pending read within the execution.
+Each HTTP attempt allows 2.5 seconds and at most 5 MB. The bot builds URLs
+from fixed provider endpoints, rejects redirects and sends the Finnhub token
+in the `X-Finnhub-Token` header only to Finnhub. Market lookup logs contain
+the operation, question number, period, outcome and source when available.
+No provider credentials, unfiltered responses or user text go into those logs.
+
 ## Deploy from GitHub
 
 After review and merge, **Deploy Appwrite functions** automatically deploys both
@@ -215,9 +290,9 @@ Reference: [Appwrite non-interactive CLI deployments](https://appwrite.io/docs/t
 
 ## Search, attachments, and response handling
 
-- `wykop-post` keeps its existing Tavily/Brave searches, retrieved sources, and
-  Yahoo current-quote lookup. All mention batches send that context to Gemini;
-  this does not enable paid Google Search grounding.
+- `wykop-post` uses Tavily or Brave for general questions and news. Recognized
+  current-price questions skip that search. Market tools fetch their own
+  evidence. Paid Google Search grounding remains off.
 - Photos, YouTube embeds, and user-supplied HTTP URLs retain Gemini attachment
   and URL-context processing. Supported attachments elsewhere in the fetched
   thread are still included when the mentioning comment itself has no media.

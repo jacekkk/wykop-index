@@ -1,4 +1,5 @@
-import { applyCurrentQuoteGuard, cleanJsonResponse } from './utils.js';
+import { applyCurrentQuoteGuard } from './market-tools.js';
+import { cleanJsonResponse } from './utils.js';
 
 const fields = ['questionId', 'postId', 'username', 'reply'];
 

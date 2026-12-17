@@ -11,13 +11,14 @@ const threadUrl = 'https://wykop.pl/api/v3/entries-threads/123/comments';
 // Every request, including Wykop writes, stays inside this test process.
 async function runMentions(t, {
   comments = [], failures = [], idle = false, noBackupKey = false,
-  question, calls, statsResponse, replies = [],
+  question, calls, statsResponse, marketResponse, replies = [],
   events, ancestors = [], threadPost, expectPostError = false, detail,
   earningsRun, useModelOverrides = false, searchFails = false, elapsedOnFailure = 0,
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of [
+    'market-data.js', 'market-tools.js', 'market-instruments.js',
     'wykop-threads.js', 'archive-schema.js', 'archive-text.js', 'archive-metrics.js', 'main.js', 'ai-response.js', 'mention-tools.js', 'mention-stats.js', 'public-history.js', 'utils.js',
     'earnings.js', 'earnings-publishing.js', 'earnings-backfill.js', 'sec-filings.js', 'sec-results.js',
   ]) {
@@ -102,7 +103,7 @@ async function runMentions(t, {
     GEMINI_API_KEY: 'test-primary', GEMINI_BACKUP_API_KEY: noBackupKey ? '' : 'test-backup',
     GEMINI_MODEL: useModelOverrides ? 'test-primary-model' : '',
     GEMINI_FALLBACK_MODEL: useModelOverrides ? 'test-fallback-model' : '',
-    SEARCH_PROVIDER: 'tavily', TAVILY_API_KEY: 'test-search',
+    SEARCH_PROVIDER: 'tavily', TAVILY_API_KEY: 'test-search', FINNHUB_API_KEY: 'test-finnhub',
   };
   const previousEnv = Object.fromEntries(Object.keys(fakeEnv).map(key => [key, process.env[key]]));
   Object.assign(process.env, fakeEnv);
@@ -149,6 +150,10 @@ async function runMentions(t, {
   const [first, second = []] = events ? events(notification) : [[notification]];
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     requests.push({ url, ...options });
+    if (url.includes('/v8/finance/chart/') || url.startsWith('https://scanner.tradingview.com/symbol?') ||
+        url.startsWith('https://finnhub.io/api/v1/quote?')) {
+      return marketResponse ? marketResponse(url, options) : new Response(null, { status: 503 });
+    }
     if (statsResponse && new URL(url).origin === 'https://fra.cloud.appwrite.io' &&
         new URL(url).pathname.startsWith('/v1/tablesdb/')) return statsResponse(url, options);
     if (url === `${threadUrl}?limit=25&expanded=true&sort=newest`) return Response.json({ data: { items: comments } });
@@ -454,7 +459,7 @@ test('statistics use only anonymous projected GETs and the final generation has 
   assert.equal(generations.length, 2);
   const [plan, final] = generations;
   assert.deepEqual(plan.config.tools[0].functionDeclarations.map(d => d.name),
-    ['describeDatabase', 'queryDatabase', 'aggregateDatabase']);
+    ['describeDatabase', 'queryDatabase', 'aggregateDatabase', 'resolveInstrument', 'getMarketData', 'getPriceHistory']);
   assert.equal(plan.config.httpOptions.timeout, 10_000);
   assert.doesNotMatch(plan.contents, /malicious comment|example.com|test-appwrite/);
   assert.deepEqual(final.config.tools, [{ urlContext: {} }]);
@@ -780,4 +785,55 @@ test('a suggested recap editor or model is not evidence of authorship', async t 
   assert.match(saved[0].reply, /Nie wiem, kto montował/);
   assert.doesNotMatch(saved[0].reply, /Claude|Astra/);
   assert.match(logs.join(' '), /no tools selected/);
+});
+
+test('a stale US price uses Finnhub once, survives final retries and overwrites model guesses in the thread', async t => {
+  const { generations, posts, saved, requests, logs } = await runMentions(t, {
+    question: '@KrachSmieciuchIndex Po ile teraz NVIDIA?',
+    calls: [{ name: 'getMarketData', args: { question: 0, instrument: 'NVIDIA' } }],
+    failures: [null, apiError(503)],
+    marketResponse: url => {
+      const time = Date.now() / 1000;
+      if (url.startsWith('https://finnhub.io/')) {
+        return Response.json({ c: 113, pc: 100, t: time - 10, ignored: 'private response field' });
+      }
+      return Response.json({ chart: { result: [{
+        meta: { symbol: 'NVDA', currency: 'USD', instrumentType: 'EQUITY', exchangeName: 'NMS', dataGranularity: '1m' },
+        timestamp: [time - 1800], indicators: { quote: [{ close: [88] }] },
+      }] } });
+    },
+    replies: [{ ...statsReply, reply: '999 PLN' }],
+  });
+  assert.equal(generations.length, 3);
+  assert.deepEqual(generations[1].contents, generations[2].contents);
+  assert.deepEqual(generations[2].config.tools, [{ urlContext: {} }]);
+  assert.match(generations[1].contents.at(-1).text, /"source":"Finnhub"/);
+  assert.doesNotMatch(JSON.stringify([logs, generations, saved]), /test-finnhub|private response field|999 PLN/);
+  assert.equal(requests.filter(r => r.url.includes('/v8/finance/chart/')).length, 1);
+  const fallback = requests.filter(r => new URL(r.url).hostname === 'finnhub.io');
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].url, 'https://finnhub.io/api/v1/quote?symbol=NVDA');
+  assert.equal(fallback[0].headers['X-Finnhub-Token'], 'test-finnhub');
+  assert.equal(requests.some(r => r.url.includes('tavily')), false);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, threadUrl + '/345/comments');
+  assert.equal(JSON.parse(posts[0].body).data.content, '@user ' + saved[0].reply);
+  assert.match(saved[0].reply, /NVDA: 113,00 USD, \+13,00%.*12:59.*Finnhub/);
+});
+
+test('planner failures cannot turn another symbol or an invalid response into a quote', async t => {
+  const { generations, posts, saved, requests, logs } = await runMentions(t, {
+    question: 'Po ile teraz szczur?', failures: [apiError(503), apiError(503)],
+    marketResponse: url => url.includes('tradingview') ? new Response('private diagnostic', { status: 403 }) :
+      Response.json({ chart: { result: [{
+        meta: { symbol: 'PKN.WA', currency: 'PLN', instrumentType: 'EQUITY', exchangeName: 'WSE', dataGranularity: '1m' },
+        timestamp: [Date.now() / 1000], indicators: { quote: [{ close: [144] }] },
+      }] } }),
+    replies: [{ ...statsReply, reply: 'Widziałem w internecie 999 USD.' }],
+  });
+  assert.equal(requests.some(r => r.url.includes('/chart/XTB.WA?')), true);
+  assert.equal(requests.some(r => r.url.includes('finnhub')), false);
+  assert.equal(posts.length, 1);
+  assert.match(saved[0].reply, /Nie udało mi się zweryfikować/);
+  assert.doesNotMatch(JSON.stringify([logs, generations, saved]), /private diagnostic|PKN.WA|999 USD|test-finnhub/);
 });
