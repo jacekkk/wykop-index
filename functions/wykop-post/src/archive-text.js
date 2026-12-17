@@ -1,4 +1,6 @@
-export function parse(text) {
+import { leaderColumns, validDate, warsawDay } from './archive-schema.js';
+
+function parse(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
@@ -17,11 +19,11 @@ function clean(value) {
     .replace(/\s+/g, ' ').trim();
 }
 
-function fold(text) {
+export function fold(text) {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('ł', 'l');
 }
 
-function excerpt(text, term, limit) {
+export function excerpt(text, term, limit) {
   if (!text) return null;
   const index = term ? fold(text).indexOf(fold(term)) : 0;
   if (index < 0) return null;
@@ -31,21 +33,17 @@ function excerpt(text, term, limit) {
 
 function selectedTopics(row) {
   const topics = parse(row.mostDiscussed);
-  if (!Array.isArray(topics)) return [];
-  return topics.slice(0, 3).map(item => typeof item === 'string'
-    ? clean(item) : [clean(item?.asset), clean(item?.reasoning)].filter(Boolean).join(' — ')).filter(Boolean);
-}
-
-export function dailySummaries(days) {
-  const available = days.filter(row => clean(row.summary));
-  return {
-    availableDays: available.length,
-    latest: available.slice(-3).map(row => ({
-      date: row.date, index: Number.isFinite(row.sentiment) ? row.sentiment : null,
-      summary: excerpt(clean(row.summary), null, 550),
-      topics: selectedTopics(row).map(text => excerpt(text, null, 95)),
-    })),
-  };
+  const assets = new Set(), explanations = [];
+  if (Array.isArray(topics)) {
+    for (const item of topics.slice(0, 3)) {
+      const legacy = typeof item === 'string';
+      const asset = legacy ? clean(item).split(/\s+[-–—]\s+|:\s+/, 1)[0].trim() : clean(item?.asset);
+      if (asset) assets.add(asset.slice(0, 80));
+      const explanation = legacy ? clean(item) : [asset, clean(item?.reasoning)].filter(Boolean).join(' — ');
+      if (explanation) explanations.push(explanation);
+    }
+  }
+  return { topics: assets.size ? [...assets] : null, explanations };
 }
 
 function video(row) {
@@ -59,40 +57,6 @@ function video(row) {
   return { key, title, analysis, publishedAt: Number.isFinite(published) ? new Date(published).toISOString() : null };
 }
 
-export function tomekHistory(readings, term) {
-  const videos = new Map();
-  for (const row of readings) {
-    const item = video(row);
-    if (!item) continue;
-    const text = excerpt([item.title, item.analysis].filter(Boolean).join(' — '), term, 550);
-    if (text) videos.set(item.key, { analysisDate: row.date, publishedAt: item.publishedAt, excerpt: text });
-  }
-  return { term, matchingVideos: videos.size, latest: [...videos.values()].sort((a, b) =>
-    b.analysisDate.localeCompare(a.analysisDate)).slice(0, 4) };
-}
-
-export function searchHistory(days, term) {
-  const matches = [];
-  let availableDays = 0;
-  for (const row of days) {
-    const item = video(row);
-    const sources = [
-      ['summary', clean(row.summary)],
-      ...selectedTopics(row).map(text => ['topic', text]),
-      ['tomek', item ? item.title + ' — ' + item.analysis : ''],
-    ];
-    if (sources.some(([, text]) => text)) availableDays++;
-    for (const [source, text] of sources) {
-      const found = excerpt(text, term, 300);
-      if (found) {
-        matches.push({ date: row.date, source, excerpt: found });
-        break;
-      }
-    }
-  }
-  return { term, availableDays, matchingDays: matches.length, first: matches[0]?.date ?? null, latest: matches.slice(-5) };
-}
-
 function quote(item) {
   if (typeof item === 'string') {
     const match = item.match(/^@?([\w-]+)\s*(?:\((\w+)\)\s*[:–-]?|:)\s*(.*)$/s);
@@ -104,39 +68,80 @@ function quote(item) {
   if (!user || !text) return null;
   const label = clean(item.sentiment).toLowerCase().replace(/^neutralny$/, 'neutral');
   const mood = ['bullish', 'bearish', 'neutral'].includes(label) ? label : 'unknown';
-  return { user, mood, text };
+  return { user, mood, quote: text };
 }
 
-export function quoteHistory(days, { username, mood, term }) {
-  const user = handle(username);
-  const counts = new Map();
-  const examples = [];
-  let daysWithQuotes = 0;
-  for (const row of days) {
-    const items = parse(row.topQuotes);
+function leaders(value) {
+  const names = parse(value)?.username;
+  if (typeof names !== 'string') return null;
+  const unique = new Set(names.split(',').map(handle).filter(Boolean));
+  return unique.size ? [...unique] : null;
+}
+
+function snapshot(row, date) {
+  const winners = Object.fromEntries(Object.entries(leaderColumns).map(([key, column]) => [key, leaders(row[column])]));
+  const { postLeaders, commentLeaders, combinedLeaders } = winners;
+  const tripleCrowns = postLeaders && commentLeaders && combinedLeaders
+    ? combinedLeaders.filter(user => postLeaders.includes(user) && commentLeaders.includes(user)) : null;
+  const summary = clean(row.summary);
+  const { topics, explanations } = selectedTopics(row);
+  const item = video(row);
+  const commentary = [summary, ...explanations, item?.title, item?.analysis].filter(Boolean).join('\n');
+  return {
+    date, index: Number.isInteger(row.sentiment) && row.sentiment >= 0 && row.sentiment <= 100 ? row.sentiment : null,
+    posts: number(row.entriesLast24h), users: number(row.uniqueUsersLast24h), followers: number(row.followers),
+    ...winners, tripleCrowns, summary: summary || null, commentary: commentary || null,
+    topics,
+  };
+}
+
+const number = value => Number.isFinite(value) ? value : null;
+
+function reports(rows, inRange) {
+  const bySymbolDate = new Map();
+  for (const row of rows) {
+    if (row.posted !== true) continue;
+    const items = parse(row.earnings);
     if (!Array.isArray(items)) continue;
-    const quotes = items.slice(0, 3).map(quote).filter(Boolean);
-    if (quotes.length) daysWithQuotes++;
-    const seen = new Set();
-    for (const q of quotes) {
-      if (user && user !== q.user) continue;
-      const text = excerpt(q.text, term, 220);
-      if (!text) continue;
-      if (!counts.has(q.user)) counts.set(q.user, {
-        user: q.user, quotedDays: 0, bullish: 0, bearish: 0, neutral: 0, unknown: 0,
-      });
-      const record = counts.get(q.user);
-      if (!seen.has(q.user)) record.quotedDays++;
-      seen.add(q.user);
-      record[q.mood]++;
-      if (!mood || q.mood === mood) examples.push({ date: row.date, user: q.user, mood: q.mood, excerpt: text });
+    for (const item of items) {
+      if (!validDate(item?.date) || !inRange(item.date) || typeof item.symbol !== 'string' ||
+          !/^[A-Za-z][A-Za-z0-9.-]{0,9}$/.test(item.symbol)) continue;
+      const symbol = item.symbol.toUpperCase();
+      const report = { date: item.date, symbol, gaapEps: item.epsSource === 'SEC EDGAR (GAAP)' };
+      for (const key of ['epsActual', 'epsEstimated', 'revenueActual', 'revenueEstimate', 'surprise']) {
+        report[key] = number(item[key]);
+      }
+      if (report.epsActual !== null || report.revenueActual !== null) {
+        bySymbolDate.set(`${symbol}/${item.date}`, report);
+      }
     }
   }
-  const sortBy = mood ?? 'quotedDays';
-  const ranking = [...counts.values()].filter(c => c[sortBy] || user)
-    .sort((a, b) => b[sortBy] - a[sortBy] || a.user.localeCompare(b.user));
-  return {
-    user, term, sortBy, daysWithQuotes, leaders: ranking.slice(0, 10),
-    examples: user || term ? examples.slice(-4) : [],
-  };
+  return [...bySymbolDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Appwrite orders by creation time. Materialize known fields into fresh
+// records, even when another request in this batch selected more columns.
+export function recordsFor(rows, { table, view, from, to, compareFrom, compareTo }) {
+  const inRange = date => (date >= from && date <= to) || (compareFrom && date >= compareFrom && date <= compareTo);
+  if (table === 'earnings') return reports(rows, inRange);
+  const records = [], daily = new Map(), videos = new Map();
+  for (const row of rows) {
+    const date = warsawDay(new Date(row.$createdAt));
+    if (!inRange(date)) continue;
+    if (view === 'videos') {
+      const item = video(row);
+      if (item) videos.set(item.key, { date, title: item.title, analysis: item.analysis, publishedAt: item.publishedAt });
+    } else if (view === 'readings') records.push(snapshot(row, date));
+    else daily.set(date, row);
+  }
+  if (view === 'videos') return [...videos.values()].sort((a, b) => a.date.localeCompare(b.date));
+  for (const [date, row] of daily) {
+    if (view === 'quotes') {
+      const items = parse(row.topQuotes);
+      if (Array.isArray(items)) {
+        for (const item of items.slice(0, 3).map(quote).filter(Boolean)) records.push({ date, ...item });
+      }
+    } else records.push(snapshot(row, date));
+  }
+  return records;
 }

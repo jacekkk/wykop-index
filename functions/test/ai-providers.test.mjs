@@ -3,7 +3,7 @@ import test from 'node:test';
 import { generateSentiment } from '../wykop-index/src/ai-provider.js';
 import { parseSentimentResponse } from '../wykop-index/src/ai-response.js';
 import { bindReplies, parseRepliesResponse } from '../wykop-post/src/ai-response.js';
-import { applyCurrentQuoteGuard } from '../wykop-post/src/utils.js';
+import { applyCurrentQuoteGuard } from '../wykop-post/src/market-tools.js';
 
 const sentiment = {
   sentiment: '35', summary: 'Przewaza ostroznosc.',
@@ -26,7 +26,7 @@ test('Gemini replies keep the flat array contract, including no replies', () => 
 
 test('Gemini replies still pass through the current-price guard', () => {
   const reply = { ...replies[0], reply: 'Cena to 999 PLN.' };
-  const notification = { questionToAnswer: 'Jaka jest aktualna cena XTB?', currentQuote: null };
+  const notification = { questionToAnswer: 'Jaka jest aktualna cena XTB?', marketData: [] };
   const guarded = applyCurrentQuoteGuard(reply, notification);
   assert.match(guarded.reply, /Nie udało mi się zweryfikować/);
   assert.equal(applyCurrentQuoteGuard(reply, { questionToAnswer: 'Co myślisz o wynikach?' }), reply);
@@ -36,8 +36,8 @@ test('the price guard uses the correct mention when multiple users ask in one th
   const common = { post: { id: '123', url: 'https://wykop.pl/wpis/123' }, searchResultsRetrievedAt: '2026-12-03T19:10:00Z' };
   const quote = { price: 100, symbol: 'XTB.WA', observedAt: '2026-12-03T19:09:00Z', currency: 'PLN' };
   const notifications = [
-    { ...common, replyToUsername: 'first', questionToAnswer: 'Jaka jest aktualna cena XTB?', currentQuote: quote },
-    { ...common, replyToUsername: 'second', questionToAnswer: 'Jaka jest aktualna cena Orlenu?', currentQuote: null },
+    { ...common, replyToUsername: 'first', questionToAnswer: 'Jaka jest aktualna cena XTB?', marketData: [{ name: 'getMarketData', status: 'verified', source: 'Yahoo Finance', ...quote }] },
+    { ...common, replyToUsername: 'second', questionToAnswer: 'Jaka jest aktualna cena Orlenu?', marketData: [] },
     { ...common, replyToUsername: 'third', questionToAnswer: 'Co myślisz o wynikach?' },
   ];
   const result = bindReplies([

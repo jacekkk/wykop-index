@@ -1,151 +1,87 @@
-import { activityTrends, compareMetrics } from './archive-metrics.js';
-import { dailySummaries, handle, parse, quoteHistory, searchHistory, tomekHistory } from './archive-text.js';
+import { schema } from './archive-schema.js';
+import { aggregate } from './archive-metrics.js';
+import { excerpt, fold, handle, recordsFor } from './archive-text.js';
 
-const warsaw = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Warsaw' });
-export const warsawDay = date => warsaw.format(date);
-
-export const activityColumns = {
-  posts: 'mostEntriesLast24h',
-  comments: 'mostCommentsLast24h',
-  combined: 'mostCombinedLast24h',
-};
-
-export const categories = [...Object.keys(activityColumns), 'tripleCrowns'];
-
-export function validDate(value) {
-  if (typeof value !== 'string' || !/^20\d\d-\d\d-\d\d$/.test(value)) return false;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
-}
-
-function leaders(text) {
-  const name = parse(text)?.username;
-  if (typeof name !== 'string') return new Set();
-  return new Set(name.split(',').map(handle).filter(Boolean));
-}
-
-function activity(days, { username, category }) {
-  const totals = Object.fromEntries(categories.map(key => [key, 0]));
-  const counts = Object.fromEntries(categories.map(key => [key, new Map()]));
-  for (const row of days) {
-    const winners = Object.fromEntries(Object.entries(activityColumns)
-      .map(([key, field]) => [key, leaders(row[field])]));
-    // A day can have all three rankings without anyone winning all three.
-    if (Object.values(winners).every(names => names.size)) {
-      winners.tripleCrowns = new Set([...winners.combined].filter(user =>
-        winners.posts.has(user) && winners.comments.has(user)));
-    }
-    for (const [key, names] of Object.entries(winners)) {
-      if (!names.size && key !== 'tripleCrowns') continue;
-      totals[key]++;
-      for (const user of names) counts[key].set(user, (counts[key].get(user) ?? 0) + 1);
-    }
-  }
-  if (username) {
-    const user = handle(username);
-    return {
-      user, rankedDays: totals,
-      daysInFirstPlace: Object.fromEntries(Object.entries(counts).map(([key, map]) => [key, totals[key] ? map.get(user) ?? 0 : null])),
-    };
-  }
-  const ranking = [...counts[category]].sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
-  return {
-    category, rankedDays: totals[category],
-    leaders: ranking.slice(0, 10).map(([user, daysInFirstPlace]) => ({ user, daysInFirstPlace })),
-    moreTiedAtCutoff: ranking.length > 10 && ranking[9][1] === ranking[10][1],
-  };
-}
-
-function sentiment(rows, { below, above }, extremes) {
-  const points = rows.filter(row => Number.isInteger(row.sentiment) && row.sentiment >= 0 && row.sentiment <= 100)
-    .map(row => ({ date: row.date, index: row.sentiment }));
-  if (!points.length) return { readings: 0 };
-  const minimum = points.reduce((a, b) => a.index < b.index ? a : b);
-  const maximum = points.reduce((a, b) => a.index > b.index ? a : b);
-  if (extremes) return { readings: points.length, minimum, maximum };
-  const result = {
-    dailyReadings: points.length,
-    average: Number((points.reduce((sum, p) => sum + p.index, 0) / points.length).toFixed(2)),
-    minimum, maximum, recent: points.slice(-14),
-  };
-  if (below != null || above != null) {
-    const matches = points.filter(p => below != null ? p.index < below : p.index > above);
-    result.threshold = { below, above, days: matches.length, latest: matches.at(-1) ?? null };
-  }
-  return result;
-}
-
-const normalize = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const aliases = [
   ['nvidia', 'nvda'], ['microsoft', 'msft', 'okniorz'], ['micron', 'mu'],
   ['xtb', 'szczur'], ['orlen', 'olejorz'], ['bitcoin', 'btc'],
 ];
+const normalize = text => fold(text).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
-function topics(days, topic) {
-  const key = normalize(topic);
-  const terms = aliases.find(group => group.includes(key)) ?? [key];
-  const months = new Map();
-  let lists = 0, appearances = 0;
-  for (const row of days) {
-    const items = parse(row.mostDiscussed);
-    if (!Array.isArray(items)) continue;
-    // January's legacy lists were strings like "Microsoft - explanation".
-    const assets = items.slice(0, 3).map(item => typeof item === 'string'
-      ? item.split(/\s+[-–—]\s+|:\s+/, 1)[0] : item?.asset)
-      .filter(asset => typeof asset === 'string' && asset.trim()).map(normalize);
-    if (!assets.length) continue;
-    const month = row.date.slice(0, 7);
-    if (!months.has(month)) months.set(month, { month, lists: 0, appearances: 0 });
-    lists++;
-    months.get(month).lists++;
-    if (assets.some(asset => terms.some(term => ` ${asset} `.includes(` ${term} `)))) {
-      appearances++;
-      months.get(month).appearances++;
-    }
+function matches(actual, type, { op, value }) {
+  if (type === 'handles') return actual.includes(handle(value));
+  if (type === 'handle') return actual === handle(value);
+  if (type === 'assets') {
+    const key = normalize(value);
+    const terms = aliases.find(group => group.includes(key)) ?? [key];
+    return actual.some(asset => terms.some(term => ` ${normalize(asset)} `.includes(` ${term} `)));
   }
-  return { topic, lists, appearances, monthly: [...months.values()] };
+  if (op === 'contains') return fold(actual).includes(fold(value.trim()));
+  if (type === 'ticker') return actual === value.toUpperCase();
+  if (type === 'boolean') return String(actual) === value;
+  const target = type === 'number' ? Number(value) : value;
+  switch (op) {
+    case 'eq': return actual === target;
+    case 'lt': return actual < target;
+    case 'lte': return actual <= target;
+    case 'gt': return actual > target;
+    case 'gte': return actual >= target;
+    default: return false;
+  }
 }
 
-function earnings(rows, { symbol, from, to }) {
-  const reports = new Map();
-  for (const row of rows) {
-    if (row.posted !== true) continue;
-    const items = parse(row.earnings);
-    if (!Array.isArray(items)) continue;
-    for (const item of items) {
-      if (item?.symbol !== symbol || !validDate(item.date) || item.date < from || item.date > to) continue;
-      const report = { date: item.date };
-      for (const field of ['epsActual', 'epsEstimated', 'revenueActual', 'revenueEstimate']) {
-        if (Number.isFinite(item[field])) report[field] = item[field];
+function query(rows, { fields, order, sortBy, limit, filters }, types) {
+  const direction = order === 'desc' ? -1 : 1;
+  // Break ties by recency, including intraday observations.
+  const sorted = [...rows].reverse().sort((a, b) => {
+    if (a[sortBy] === b[sortBy]) return 0;
+    return (a[sortBy] < b[sortBy] ? -1 : 1) * direction;
+  });
+  const records = [];
+  let clippedLists = false;
+  for (const row of sorted.slice(0, limit)) {
+    const record = {};
+    for (const field of fields) {
+      let value = row[field];
+      if (types[field] === 'text') {
+        const term = filters.find(f => f.field === field)?.value.trim();
+        value = excerpt(value, term, field === 'quote' ? 220 : 550);
+      } else if (Array.isArray(value) && value.length > 10) {
+        value = value.slice(0, 10);
+        clippedLists = true;
       }
-      if (report.epsActual == null && report.revenueActual == null) continue;
-      if (item.epsSource === 'SEC EDGAR (GAAP)') report.gaapEps = true;
-      reports.set(item.date, report);
+      record[field] = value;
     }
+    records.push(record);
   }
-  return { symbol, reports: [...reports.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 8) };
+  return { records, clippedLists, truncated: records.length < rows.length };
 }
 
-export function summarize(name, args, rows) {
-  if (name === 'getEarningsHistory') return earnings(rows, args);
-  // Input is ordered by creation time. Keep the final snapshot for each Warsaw day.
-  const from = args.compareFrom && args.compareFrom < args.from ? args.compareFrom : args.from;
-  const to = args.compareTo && args.compareTo > args.to ? args.compareTo : args.to;
-  const readings = rows.map(row => ({ ...row, date: warsawDay(new Date(row.$createdAt)) }))
-    .filter(row => row.date >= from && row.date <= to);
-  if (name === 'getSentimentExtremes') return sentiment(readings, args, true);
-  if (name === 'getTomekHistory') return tomekHistory(readings, args.term);
-  const daily = [...new Map(readings.map(row => [row.date, row])).values()];
-  switch (name) {
-    case 'getDailySummaries': return dailySummaries(daily);
-    case 'getQuoteHistory': return quoteHistory(daily, args);
-    case 'searchHistory': return searchHistory(daily, args.term);
-    case 'getActivityTrends': return activityTrends(daily, args.metric);
-    case 'compareMetrics': return compareMetrics(daily, args);
-    case 'getSentimentHistory': return sentiment(daily, args, false);
-    case 'getUserStats':
-    case 'getActivityLeaderboard': return activity(daily, args);
-    case 'getTopicTrends': return topics(daily, args.topic);
-    default: throw new Error('Unknown statistic');
+// Never forward raw records. Numeric results cover the full matching set
+// even when only a few projected rows or groups fit in the answer budget.
+export function evaluate({ name, args }, rawRows) {
+  const { table, view, filters, sortBy, operation, field, otherField } = args;
+  if (name === 'describeDatabase') return table ? { [table]: schema[table] } : schema;
+  const types = schema[table][view];
+  const source = recordsFor(rawRows, args);
+  const needed = [field, otherField, sortBy, ...filters.map(f => f.field)].filter(Boolean);
+  const available = source.filter(row => needed.every(key => row[key] != null));
+  const rows = available.filter(row => filters.every(f => matches(row[f.field], types[f.field], f)));
+  const coverage = { total: source.length, available: available.length, matched: rows.length };
+  const result = operation ? aggregate(rows, args, available) : query(rows, args, types);
+  if (result.first?.rankedDays != null) {
+    coverage.firstRankedDays = result.first.rankedDays;
+    coverage.secondRankedDays = result.second.rankedDays;
   }
+  if (result.rankings) {
+    coverage.rankedDays = Object.fromEntries(Object.entries(result.rankings).map(([key, r]) => [key, r.available]));
+  }
+  const facts = { coverage, ...result };
+  const list = facts.records ?? facts.groups;
+  while (list?.length && JSON.stringify(facts).length > 6000) {
+    list.pop();
+    facts.truncated = true;
+  }
+  if (JSON.stringify(facts).length > 6000) throw new Error('Archive output exceeds budget');
+  return facts;
 }

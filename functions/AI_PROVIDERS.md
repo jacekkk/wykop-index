@@ -34,43 +34,113 @@ one minute of the configured Appwrite timeout for publication and bookkeeping.
 
 ## Public statistics in mention replies
 
-Questions such as “Kiedy ostatnio indeks był poniżej 20?” and “Kto w listopadzie
-najczęściej wygrywał ranking komentarzy?” can use the bot's public archive.
-No MCP server, new secret, database migration or change to Appwrite permissions
-is required.
+Gemini can use exactly three read-only database tools. Their schema is local
+to `wykop-post`. The planner receives it with the questions and can request
+data immediately. These tools cannot discover, read or write `replies`,
+`subscribers` or any other tables. The normal bot code still saves successful
+replies and manages subscriptions separately.
 
-| Gemini function | What the bot computes locally |
+| Tool | What the bot does |
 | --- | --- |
-| `getSentimentHistory` | Last reading per Warsaw day, mean, range, latest 14 daily values and optional strict threshold count and last match |
-| `getSentimentExtremes` | Minimum and maximum over all recorded readings, including intraday updates |
-| `getUserStats` | One handle's days in first place for posts, comments, combined activity and all three together |
-| `getActivityLeaderboard` | Up to ten leaders in one of those categories, with a flag for ties at the cutoff |
-| `getTopicTrends` | Days an asset appeared among the three main topics, split by month |
-| `getEarningsHistory` | Up to eight dated reports for a ticker from posted results, with available EPS and revenue figures |
-| `getDailySummaries` | Latest three daily summaries with their index and top topics |
-| `getQuoteHistory` | Up to ten users ranked by days quoted or count of selected quotes with a given mood, plus up to four excerpts for a user or search term |
-| `getTomekHistory` | Up to four distinct videos with saved analysis excerpts, optionally filtered by phrase |
-| `getActivityTrends` | Daily coverage, growth, extremes and monthly averages for posts, unique users, followers or the index |
-| `compareMetrics` | Pearson correlation, longest streak strictly above or below a threshold, or two period averages |
-| `searchHistory` | Literal case- and accent-insensitive search of daily summaries, topic commentary and Tomek analyses, with up to five dated excerpts |
+| `describeDatabase` | Returns public tables, views, field names and types without making a network request |
+| `queryDatabase` | Selects fields, filters, sorts and returns a limited set of public records |
+| `aggregateDatabase` | Computes counts, grouped statistics, trends, correlations, streaks, frequencies and period comparisons over the full matching set |
 
-Rankings include ties, count a user at most once per category per Warsaw day,
-and combine `vladi_putin` with `el_Vladi`. Only daily winners were recorded.
-The archive cannot establish a user's total annual comment count. Topic
-frequency measures discussion, not how bullish users were about a stock.
-A day without a usable ranking or topic list does not enter its denominator.
+The [schema and validation rules](wykop-post/src/archive-schema.js) define
+the available data. The bot maps logical fields to fixed Appwrite columns.
 
-The last reading per Warsaw day supplies the daily statistics. Tomek searches
-include intraday analyses by analysis date and deduplicate by video. These
-records contain the bot's summaries, not transcripts or verified forecasts.
-Text matches cover archived commentary only. Quote moods describe the selected
-quotes. The absence of a match says nothing about posts outside the archive.
+| Table | View | Public data |
+| --- | --- | --- |
+| `sentiment` | `daily` (default) | Last reading per Warsaw date, index, rolling posts and unique users, followers, daily winners, top topics, summary and searchable commentary |
+| `sentiment` | `readings` | The same fields for every reading, including intraday highs and lows |
+| `sentiment` | `quotes` | Selected quote text, handle and mood, one record per quote in the daily snapshot |
+| `sentiment` | `videos` | Most recent saved analysis per video in the range, title, analysis date and publication time |
+| `earnings` | `reports` (default) | Posted reports with actual EPS or revenue, ticker, report date, available estimates, EPS surprise and SEC GAAP flag |
 
-Rolling 24-hour activity snapshots can overlap. The tools report observed
-values and averages, never cumulative post or unique user totals. Missing
-calendar days break streaks. A correlation requires at least three matching
-days and variation in both metrics. A period comparison reports the second
-period's mean minus the first.
+Every request includes a question number. Reads require a table and accept
+an inclusive `from` and `to`, defaulting to the last 366 Warsaw dates. Up to
+three filters are combined with AND. Comparisons on numbers and dates
+support `eq`, `lt`, `lte`, `gt` and `gte`. Use `contains` for literal text
+search or list membership and `eq` for categorical fields.
+
+For example, to answer “Kiedy ostatnio indeks spadł poniżej 20 przy ponad
+300 wpisach?” the planner can call `queryDatabase` with these arguments.
+
+```json
+{
+  "question": 0,
+  "table": "sentiment",
+  "fields": ["date", "index", "posts"],
+  "filters": [
+    {"field": "index", "op": "lt", "value": "20"},
+    {"field": "posts", "op": "gt", "value": "300"}
+  ],
+  "sortBy": "date",
+  "order": "desc",
+  "limit": 1
+}
+```
+
+For monthly counts of days XTB appeared among the three most discussed
+assets, `aggregateDatabase` can use the following arguments.
+
+```json
+{
+  "question": 0,
+  "table": "sentiment",
+  "operation": "count",
+  "groupBy": "month",
+  "filters": [{"field": "topics", "op": "contains", "value": "XTB"}]
+}
+```
+
+Counts, distinct days and numeric summaries can group by month, weekday
+or a category in the chosen view. Non-calendar groups are ranked by count.
+Missing calendar days break streaks. Pearson correlation requires at least
+three paired observations and variation in both measures. Rolling 24-hour
+windows overlap, so cumulative post and user counts are unavailable.
+
+Results report the source record count, records with usable filtering,
+sorting and measurement fields, and records matching all filters.
+Projections may contain nulls. A query returns at most seven fields and
+15 records. Grouped statistics return up to 15 groups. Each result is
+limited to 6,000 serialized characters. Excerpts may be shortened and the
+bot signals omitted records and clipped lists. Missing coverage cannot
+establish that something never happened.
+
+### Comparing activity and explaining limits
+
+Use `frequency` on a daily leader list to count wins including ties. With
+a username and no field it reports all four rankings separately. The handles
+`vladi_putin` and `el_Vladi` count as one person. A triple crown means
+leading posts, comments and combined activity on the same day.
+
+For “Kto ostatnio zamilkł?” use `shareChange` on `combinedLeaders`. Someone
+who led on 5 of 16 recorded days and then 2 of 22 went from 31.25% to 9.09%,
+a drop of 22.16 percentage points. The archive cannot establish whether
+they stopped writing or why.
+
+`shareChange` and numeric `compare` accept two chronological, non-overlapping
+inclusive periods using `from`, `to`, `compareFrom` and `compareTo`. Omitting
+all dates compares two complete 30-day windows ending yesterday in Warsaw.
+An undated event such as a bear market has no known start date in the archive.
+A user absent from a covered ranking has zero wins. A missing ranking gives
+no evidence either way.
+
+Gemini is instructed to separate facts from jokes and avoid inventing
+personal financial circumstances, motives or production credits. The reply
+code also handles common Polish questions about who went quiet and who
+edited the bot's recap. These checks only cover specific phrasings.
+
+### Lookup logs
+
+Appwrite execution logs include a `Mention lookup` JSON record for each
+validated call. It contains the tool name, question number in the planning
+batch, dates, filters, outcome and relevant counts, including zero matches.
+Usernames and nonnumeric filter values in these records are redacted.
+Raw questions, result text, credentials and backend error bodies are excluded.
+The planner logs empty selections, rejected calls and limits separately.
+A completed lookup can have insufficient coverage for a comparison.
 
 ### Access and cost
 
@@ -100,6 +170,81 @@ period's mean minus the first.
 - Only matching entry and author pairs can receive a reply. The bot uses
   the original notification for the destination, stored URL and question.
   Ambiguous matches, duplicate replies, opt-outs and oversized replies are skipped.
+
+## Market data in mention replies
+
+The same Gemini planning request offers three market tools alongside the
+three archive tools. A question can request two operations, for example
+one month of returns for each of AMD and Nvidia. Market lookups run in
+parallel with public archive reads. They share the four-operation batch
+limit and eight-second deadline. No extra model round trip is required.
+
+| Tool | What the function returns |
+| --- | --- |
+| `resolveInstrument` | Listing symbol, exchange code and currency or a request to clarify an ambiguous name |
+| `getMarketData` | Timestamped price, source and any verified session, change and volume |
+| `getPriceHistory` | Price return, period high and low, latest daily price and percentage below the high, with dates |
+
+Each request specifies the `question` number and a single `instrument` from
+that question. The bot handles common nicknames locally, including
+`szczur`, `olejorz` and `okniorz`. For other companies, Yahoo Finance search
+must identify an exact symbol or one unambiguous company match on a
+supported exchange. A search result's position cannot select the ticker.
+A user can clarify by supplying a ticker with a market suffix, e.g. `0992.HK`.
+Generic web snippets cannot establish a price.
+
+### Quote sources and freshness
+
+| Instrument | First source | Fallback when unavailable or older than five minutes |
+| --- | --- | --- |
+| US stocks and ETFs | Yahoo Finance | [Finnhub quote](https://finnhub.io/docs/api/quote) using the existing `FINNHUB_API_KEY` when available |
+| Warsaw listings, selected indices, FX pairs and futures | Yahoo Finance | TradingView for mapped instruments |
+| BTC, ETH, SOL and XRP in USD | Yahoo Finance | CoinGecko |
+| Explicit USDT pairs for those four assets | Binance | Unavailable if Binance fails. The bot never substitutes a USD quote |
+
+The bot checks timestamps, rejects prices older than five days or more
+than one minute in the future and prefers the newer valid observation.
+Quotes older than five minutes and delayed TradingView feeds are labelled
+as potentially delayed. The Warsaw time is the provider's observation or
+bar update, which may differ from the last trade. None of these feeds
+guarantees exchange real-time data. The source's terms and entitlements
+apply. The market tools do not use `FMP_API_KEY`.
+
+Yahoo quotes must match the requested symbol, currency, exchange and
+instrument type. Explicit US pre-market and after-hours questions use the
+last matching Yahoo session from five days of minute bars. A regular quote
+cannot fill a missing session. When available, the change is relative to
+the preceding regular close. Binance and CoinGecko report 24-hour changes.
+Volumes can be unavailable. The bot checks another Yahoo chart host if
+the primary host fails and there is no usable alternative.
+
+### Historical prices and safeguards
+
+`getPriceHistory` requires `period` chosen from `1w`, `1mo`, `3mo`, `6mo`,
+`ytd`, `1y`, `5y` or `max`. Both Yahoo chart hosts use explicit daily
+ranges. The return compares the close on or before the boundary with
+the latest daily bar, which can still be in progress. It excludes
+dividends. The function compares two returns only when their dates match.
+An all-time high requires daily data back to the provider's listing date.
+Incomplete, stale or downsampled series can produce an unavailable result.
+USDT history is unsupported.
+
+The function formats direct market answers in Polish from validated results.
+If Gemini skips a direct price lookup, the function can still recognize a
+known instrument in the question. For a bare follow-up like “Po ile teraz?”
+the bot can use one unambiguous known listing in the direct parent comment
+or, for a top-level question, the original post. It ignores sibling comments.
+Ambiguous or unavailable data cannot
+be replaced by a model-generated quote. Questions outside the supported
+patterns still depend on the planner recognizing the request. The reply
+must still pass the normal author, thread and question checks.
+
+Identical provider requests share one pending read within the execution.
+Each HTTP attempt allows 2.5 seconds and at most 5 MB. The bot builds URLs
+from fixed provider endpoints, rejects redirects and sends the Finnhub token
+in the `X-Finnhub-Token` header only to Finnhub. Market lookup logs contain
+the operation, question number, period, outcome and source when available.
+No provider credentials, unfiltered responses or user text go into those logs.
 
 ## Deploy from GitHub
 
@@ -145,9 +290,9 @@ Reference: [Appwrite non-interactive CLI deployments](https://appwrite.io/docs/t
 
 ## Search, attachments, and response handling
 
-- `wykop-post` keeps its existing Tavily/Brave searches, retrieved sources, and
-  Yahoo current-quote lookup. All mention batches send that context to Gemini;
-  this does not enable paid Google Search grounding.
+- `wykop-post` uses Tavily or Brave for general questions and news. Recognized
+  current-price questions skip that search. Market tools fetch their own
+  evidence. Paid Google Search grounding remains off.
 - Photos, YouTube embeds, and user-supplied HTTP URLs retain Gemini attachment
   and URL-context processing. Supported attachments elsewhere in the fetched
   thread are still included when the mentioning comment itself has no media.
