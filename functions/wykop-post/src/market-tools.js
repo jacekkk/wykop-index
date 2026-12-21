@@ -24,7 +24,7 @@ export const marketInstructions = `For prices, market moves and returns use mark
 For "Po ile teraz szczur?", call getMarketData with instrument "szczur". For ticker identification alone use resolveInstrument.
 For "Ile Micron spadł od ATH?" call getPriceHistory with instrument "Micron" and period "max". For a month use 1mo. Use one call per instrument for comparisons with the same period.
 For regular quotes, premarket, after-hours, volume or today's move use getMarketData. Do not call resolveInstrument first.
-Use market tools only for requested market figures or instrument identification. Never use them for index archive statistics, investment opinions, forecasts or earnings report figures.`;
+Use market tools only for requested market figures or instrument identification. Skip them for reactions to earnings, banter, index archive statistics, investment opinions and forecasts unless the author also asks for a market figure.`;
 
 export function validateMarketCall({ name, args }, questions) {
   const spec = marketDeclarations.find(d => d.name === name);
@@ -119,71 +119,67 @@ export async function runMarketTools(requests, notifications, signal, log) {
   }
   const results = await Promise.all(requests.map(lookup));
   for (const [i, request] of requests.entries()) {
-    (notifications[request.args.question].marketData ??= []).push(results[i]);
+    const notification = notifications[request.args.question];
+    const result = results[i];
+    if (result.observedAt) {
+      result.observedAtWarsaw = new Date(result.observedAt).toLocaleString('pl-PL', {
+        timeZone: 'Europe/Warsaw', dateStyle: 'short', timeStyle: 'short',
+      });
+    }
+    (notification.marketData ??= []).push(result);
+    const [a, b] = notification.marketData;
+    if (b && [a, b].every(r => r.name === 'getPriceHistory' && r.status === 'verified') &&
+        a.symbol !== b.symbol && a.period === b.period &&
+        a.first.date === b.first.date && a.latest.date === b.latest.date) {
+      notification.returnComparison = {
+        first: a.symbol, second: b.symbol,
+        firstMinusSecondPercentagePoints: Number((a.returnPct - b.returnPct).toFixed(3)),
+      };
+    }
   }
 }
 
-const sessions = { pre: 'przed sesją', regular: 'sesja regularna', post: 'po sesji', continuous: 'rynek 24/7' };
-const format = (value, digits = 2) => value.toLocaleString('pl-PL', { minimumFractionDigits: 2, maximumFractionDigits: digits });
-const price = (value, type) => format(value, type === 'CURRENCY' ? 5 : value < 1 ? 8 : 2);
-const pct = value => `${value > 0 ? '+' : ''}${format(value)}%`;
-
-function render(result, question) {
-  if (result.status === 'ambiguous') return 'Pasuje kilka instrumentów. Podaj proszę ticker i giełdę.';
-  if (result.status !== 'verified') return 'Nie udało mi się zweryfikować danych dla tego instrumentu.';
-  const { symbol, currency, type, source, session, observedAt } = result;
-  const unit = type === 'INDEX' ? 'pkt' : currency;
-  if (result.name === 'resolveInstrument') return `${symbol} (${result.exchange}, ${currency})`;
-  if (result.name === 'getPriceHistory') {
-    const { first, latest, high, low, returnPct, fromHighPct } = result;
-    if (result.period === 'max' && /\bATH\b/i.test(question)) {
-      return `${symbol}: ${pct(fromHighPct)} od ATH (${price(high.price, type)} ${unit} z ${high.date}). Ostatnia cena z danych dziennych: ${price(latest.price, type)} ${unit} (${latest.date}, ${source}).`;
-    }
-    const peak = result.period === 'max' ? 'ATH' : 'Maks.';
-    return `${symbol} (${first.date} – ${latest.date}): ${price(first.price, type)} → ${price(latest.price, type)} ${unit} (${pct(returnPct)}). ${peak} ${price(high.price, type)} (${high.date}), min. ${price(low.price, type)} (${low.date}). Od szczytu ${pct(fromHighPct)}. Dane dzienne, ${source}.`;
-  }
-  const time = new Date(observedAt).toLocaleString('pl-PL', {
-    timeZone: 'Europe/Warsaw', dateStyle: 'short', timeStyle: 'short',
-  });
-  const label = result.delayed || Date.now() - Date.parse(observedAt) > 5 * 60_000
-    ? 'ostatnie dostępne, możliwe opóźnienie' : 'notowanie';
-  const info = [label, sessions[session], time + ' (PL)', source].filter(Boolean).join(', ');
-  const basis = result.changeBasis === '24h' ? '24 h' : 'względem zamknięcia';
-  const change = result.changePct == null ? '' : `, ${pct(result.changePct)} ${basis}`;
-  const volume = /wolumen|volume|obroty/i.test(question)
-    ? ` Wolumen: ${result.volume?.toLocaleString('pl-PL') ?? 'brak danych'}.` : '';
-  return `${symbol}: ${price(result.price, type)} ${unit}${change} (${info}).${volume}`;
+// Validation can decline a draft, never compose one. Check explicit market
+// amounts against this mention's evidence, allowing ordinary quote rounding.
+function sameNumber(actual, expected) {
+  return Number.isFinite(expected) &&
+    (actual === expected || [2, 3, 4, 5, 6, 8].some(n => actual === Number(expected.toFixed(n))));
 }
 
-// Direct market answers are assembled from this notification's typed facts.
-// Web results and generated numbers cannot replace missing provider data.
-export function applyCurrentQuoteGuard(reply, notification) {
-  const question = notification.questionToAnswer;
-  const market = notification.marketData ?? [];
-  const wantsHistory = historyQuestion(question);
-  const wantsPrice = isCurrentPriceQuestion(question);
-  if (!market.length && !wantsPrice && !wantsHistory && !notification.marketRejected) return reply;
-  if (wantsPrice && !market.length && !explicitInstruments(question).length) {
-    return { ...reply, reply: 'O który instrument chodzi? Podaj proszę ticker i giełdę.' };
-  }
-  const results = market.filter(r => {
-    if (r.status === 'ambiguous') return true;
-    if (wantsHistory) return r.name === 'getPriceHistory';
-    if (wantsPrice) return r.name === 'getMarketData';
-    return true;
-  });
-  const lines = [...new Set(results.map(r => render(r, question)))];
-  if (results.length === 2 && results.every(r => r.name === 'getPriceHistory' && r.status === 'verified')) {
-    const [a, b] = results;
-    if (a.symbol !== b.symbol && a.first.date === b.first.date && a.latest.date === b.latest.date) {
-      const difference = a.returnPct - b.returnPct;
-      lines.unshift(difference === 0 ? 'Taka sama zmiana procentowa.' :
-        `${difference > 0 ? a.symbol : b.symbol} wypada lepiej o ${format(Math.abs(difference))} pkt proc.`);
+const currencyCodes = new Map([['$', 'USD'], ['€', 'EUR'], ['ZŁ', 'PLN']]);
+const figure = /(?<![\p{L}\d])([$€])?\s*([+\-−]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?)\s*(%|pkt\.?\s*proc\.?|USDT|USD|EUR|PLN|HKD|JPY|CHF|GBP|zł|[$€])?/giu;
+
+export function hasUnsupportedMarketFigures(text, notification) {
+  const { questionToAnswer, marketData = [], returnComparison } = notification;
+  const quote = isCurrentPriceQuestion(questionToAnswer);
+  const history = historyQuestion(questionToAnswer);
+  // An incidental lookup must not veto an earnings discussion. An EPS
+  // amount in that discussion is not a claim about the share price.
+  if (!quote && !history) return false;
+
+  const verified = marketData.filter(r => r.status === 'verified');
+  // Dates, session times, time spans and index names can also contain digits.
+  const body = text
+    .replace(/\b(?:\d{4}-\d\d-\d\d|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2}(?::\d{2})?)\b/g, ' ')
+    .replace(/\b(?:S&P\s*500|Nasdaq\s*100|WIG\s*20|\d+\s*(?:h|min|minut\w*|godzin\w*|dni|tygodni\w*|lat))\b/gi, ' ');
+  for (const [, prefix, raw, suffix] of body.matchAll(figure)) {
+    const amount = Number(raw.replace(/\s/g, '').replace(',', '.').replace('−', '-'));
+    const unit = (prefix || suffix || '').toUpperCase();
+    if (unit.startsWith('PKT')) {
+      if (!sameNumber(Math.abs(amount), Math.abs(returnComparison?.firstMinusSecondPercentagePoints))) return true;
+      continue;
     }
+    const supported = verified.some(r => {
+      if (unit === '%') {
+        return [r.changePct, r.returnPct, r.fromHighPct].some(v => sameNumber(amount, v));
+      }
+      if (unit && (currencyCodes.get(unit) ?? unit) !== r.currency) return false;
+      if (!unit && (amount === r.volume || amount === r.observations)) return true;
+      if (r.name === 'getMarketData') return sameNumber(amount, r.price);
+      if (r.name !== 'getPriceHistory' || (quote && !history)) return false;
+      return [r.first, r.latest, r.low, r.high].some(v => sameNumber(amount, v?.price));
+    });
+    if (!supported) return true;
   }
-  const answer = lines.join('\n');
-  return {
-    ...reply,
-    reply: answer && answer.length <= 800 ? answer : 'Nie udało mi się zweryfikować danych rynkowych, więc nie będę zgadywać.',
-  };
+  return false;
 }

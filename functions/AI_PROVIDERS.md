@@ -128,9 +128,9 @@ A user absent from a covered ranking has zero wins. A missing ranking gives
 no evidence either way.
 
 Gemini is instructed to separate facts from jokes and avoid inventing
-personal financial circumstances, motives or production credits. The reply
-code also handles common Polish questions about who went quiet and who
-edited the bot's recap. These checks only cover specific phrasings.
+personal financial circumstances, motives or production credits. Gemini
+writes the reply even when someone asks who went quiet or who edited the
+recap. Correct interpretation of the evidence depends on the model.
 
 ### Lookup logs
 
@@ -153,7 +153,7 @@ A completed lookup can have insufficient coverage for a comparison.
   attempts of up to ten seconds each, and skips attempts with less than 60
   seconds of generation budget left. Reads share up to eight seconds. The
   final generation reuses the facts across retries and retains URL Context,
-  attachments, the live-price guard and the original four-minute deadline.
+  attachments, market figure validation and the original four-minute deadline.
 - The bot validates every function name, argument, question number and date
   before reading. Limits are two calls per question, four per batch, and
   366 inclusive days per table. Queries use a fixed endpoint, public project
@@ -229,15 +229,26 @@ An all-time high requires daily data back to the provider's listing date.
 Incomplete, stale or downsampled series can produce an unavailable result.
 USDT history is unsupported.
 
-The function formats direct market answers in Polish from validated results.
+Gemini writes every mention reply in Polish, including quotes, clarification
+questions and explanations of missing data. The function supplies structured
+facts, Warsaw timestamps and the difference in percentage points for aligned
+return comparisons. An incidental quote lookup has no say in the wording of
+a comment about earnings. Gemini can respond to the original report or
+skip a remark that does not invite a reply.
+
 If Gemini skips a direct price lookup, the function can still recognize a
 known instrument in the question. For a bare follow-up like “Po ile teraz?”
 the bot can use one unambiguous known listing in the direct parent comment
 or, for a top-level question, the original post. It ignores sibling comments.
-Ambiguous or unavailable data cannot
-be replaced by a model-generated quote. Questions outside the supported
-patterns still depend on the planner recognizing the request. The reply
-must still pass the normal author, thread and question checks.
+For recognized quote and price history questions, the function checks
+numeric amounts against that mention's verified data before publication.
+A mismatch skips only that draft and logs its question number. There is
+no canned fallback or added generation request. This check covers common
+numeric formats. It can miss claims written out in words or reject
+unrelated numbers. It cannot verify the meaning of the entire sentence.
+
+The bot still checks the author, question and thread, removes unintended
+mentions from the body and adds the original recipient when posting.
 
 Identical provider requests share one pending read within the execution.
 Each HTTP attempt allows 2.5 seconds and at most 5 MB. The bot builds URLs
@@ -332,4 +343,4 @@ node --check functions/wykop-post/src/main.js
 
 The tests use mocked providers and publishing endpoints. They cover the three
 sentiment models, credential failover, validation, video and mention routing,
-the current-price guard and deployment verification.
+market figure validation and deployment verification.

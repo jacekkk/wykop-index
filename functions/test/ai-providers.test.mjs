@@ -3,7 +3,6 @@ import test from 'node:test';
 import { generateSentiment } from '../wykop-index/src/ai-provider.js';
 import { parseSentimentResponse } from '../wykop-index/src/ai-response.js';
 import { bindReplies, parseRepliesResponse } from '../wykop-post/src/ai-response.js';
-import { applyCurrentQuoteGuard } from '../wykop-post/src/market-tools.js';
 
 const sentiment = {
   sentiment: '35', summary: 'Przewaza ostroznosc.',
@@ -24,30 +23,30 @@ test('Gemini replies keep the flat array contract, including no replies', () => 
   assert.throws(() => parseRepliesResponse('[{"reply":"missing id"}]'), /required fields/);
 });
 
-test('Gemini replies still pass through the current-price guard', () => {
-  const reply = { ...replies[0], reply: 'Cena to 999 PLN.' };
-  const notification = { questionToAnswer: 'Jaka jest aktualna cena XTB?', marketData: [] };
-  const guarded = applyCurrentQuoteGuard(reply, notification);
-  assert.match(guarded.reply, /Nie udało mi się zweryfikować/);
-  assert.equal(applyCurrentQuoteGuard(reply, { questionToAnswer: 'Co myślisz o wynikach?' }), reply);
+test('an unsupported quote is skipped without inventing a replacement or accepting a duplicate', () => {
+  const n = { post: { id: '123' }, replyToUsername: 'user', questionToAnswer: 'Jaka jest aktualna cena XTB?' };
+  const draft = { ...replies[0], reply: 'Cena to 999 PLN.' };
+  assert.deepEqual(bindReplies([draft, replies[0]], [n]), []);
+  const text = 'Kursu teraz nie mam, a wróżenie zostawiam analitykom.';
+  assert.equal(bindReplies([{ ...draft, reply: text }], [n])[0].reply, text);
 });
 
-test('the price guard uses the correct mention when multiple users ask in one thread', () => {
-  const common = { post: { id: '123', url: 'https://wykop.pl/wpis/123' }, searchResultsRetrievedAt: '2026-12-03T19:10:00Z' };
-  const quote = { price: 100, symbol: 'XTB.WA', observedAt: '2026-12-03T19:09:00Z', currency: 'PLN' };
+test('each mention keeps its own Gemini wording and verified price in a shared thread', () => {
+  const post = { id: '123', url: 'https://wykop.pl/wpis/123' };
+  const quote = { name: 'getMarketData', status: 'verified', price: 100, symbol: 'XTB.WA',
+    observedAt: '2026-12-03T19:09:00Z', currency: 'PLN', source: 'Yahoo Finance' };
   const notifications = [
-    { ...common, replyToUsername: 'first', questionToAnswer: 'Jaka jest aktualna cena XTB?', marketData: [{ name: 'getMarketData', status: 'verified', source: 'Yahoo Finance', ...quote }] },
-    { ...common, replyToUsername: 'second', questionToAnswer: 'Jaka jest aktualna cena Orlenu?', marketData: [] },
-    { ...common, replyToUsername: 'third', questionToAnswer: 'Co myślisz o wynikach?' },
+    { post, replyToUsername: 'first', questionToAnswer: 'Jaka jest aktualna cena XTB?', marketData: [quote] },
+    { post, replyToUsername: 'second', questionToAnswer: 'Jaka jest aktualna cena Orlenu?', marketData: [] },
+    { post, replyToUsername: 'third', questionToAnswer: 'Co myślisz o wynikach?' },
   ];
+  const price = 'Szczur po równe 100,00 zł. Ostatni odczyt z Yahoo Finance z 03.12.2026 o 20:09.';
   const result = bindReplies([
-    { questionId: 1, postId: '123', username: 'second', reply: 'Cena to 999 PLN.' },
+    { questionId: 1, postId: '123', username: 'second', reply: 'Orlen po 100 PLN.' },
     { questionId: 2, postId: '123', username: 'third', reply: 'Spółka poprawiła marże.' },
-    { questionId: 0, postId: '123', username: 'first', reply: 'Cena to 999 PLN.' },
+    { questionId: 0, postId: '123', username: 'first', reply: price },
   ], notifications);
-  assert.match(result[2].reply, /XTB.WA: 100,00 PLN/);
-  assert.match(result[0].reply, /Nie udało mi się zweryfikować/);
-  assert.equal(result[1].reply, 'Spółka poprawiła marże.');
+  assert.deepEqual(result.map(r => r.reply), ['Spółka poprawiła marże.', price]);
 });
 
 function runSentiment(env, failures) {

@@ -486,7 +486,7 @@ test('statistics use only anonymous projected GETs and the final generation has 
   }]);
 });
 
-test('a failed public read has no privileged retry or diagnostic leak and the current-price guard wins', async t => {
+test('failed public reads give no privileged retry, diagnostic leak or canned replacement', async t => {
   const { generations, requests, logs, result, saved } = await runMentions(t, {
     question: 'Jaka jest aktualna cena XTB i ile razy wygrał ranking?', calls,
     statsResponse: () => new Response('private diagnostic', { status: 403 }),
@@ -496,7 +496,8 @@ test('a failed public read has no privileged retry or diagnostic leak and the cu
   assert.equal(requests.filter(r => r.url.includes('/tablesdb/')).length, 1);
   assert.match(generations.at(-1).contents.at(-1).text, /"indexStats":\[\]/);
   assert.doesNotMatch(JSON.stringify([generations, logs]), /private diagnostic/);
-  assert.match(saved[0].reply, /Nie udało mi się zweryfikować/);
+  assert.deepEqual(saved, []);
+  assert.match(logs.join(' '), /Skipped unsupported market figures/);
 });
 
 test('quota routing carries over between planning and writing, and final retries reuse the same facts', async t => {
@@ -616,7 +617,7 @@ test('two questions by one user retain their own quotes and destinations when an
       return [[n, other], [n, { ...other, id: 'another-alert' }]];
     },
     replies: [
-      { ...statsReply, questionId: 1, reply: '999 PLN', commentId: 666 },
+      { ...statsReply, questionId: 1, reply: 'Z kursem XTB muszę dziś spasować.', commentId: 666 },
       { ...statsReply, reply: 'Marże wzrosły.', parentId: 777 },
       { ...statsReply, questionId: 2 },
       statsReply,
@@ -624,7 +625,7 @@ test('two questions by one user retain their own quotes and destinations when an
   });
   assert.equal(requests.filter(r => r.url.includes('expanded=true')).length, 1);
   assert.deepEqual(posts.map(p => p.url), [threadUrl + '/346/comments', threadUrl + '/345/comments']);
-  assert.match(JSON.parse(posts[0].body).data.content, /^@user Nie udało mi się zweryfikować/);
+  assert.equal(JSON.parse(posts[0].body).data.content, '@user Z kursem XTB muszę dziś spasować.');
   assert.deepEqual(JSON.parse(posts[1].body).data, { content: '@user Marże wzrosły.', adult: false });
   assert.equal(saved[0].postUrl, 'https://wykop.pl/wpis/123/komentarz/346');
   assert.equal(saved[1].postUrl, 'https://wykop.pl/wpis/123/komentarz/345');
@@ -737,7 +738,8 @@ for (const status of [400, 404, 503, 'timeout']) {
   });
 }
 
-test('a bear-market question uses two complete 30-day windows and cannot assert silence or losses', async t => {
+test('activity evidence reaches Gemini and the published ranking answer keeps its wording', async t => {
+  const draft = 'Zamilkła? Tego nie wiem. Ale alice zeszła z 2/2 pierwszych miejsc (19.09.2026 – 18.10.2026) do 0/2 (19.10.2026 – 17.11.2026). To spadek o 100 pkt proc.';
   const rows = ['2026-09-19', '2026-10-18', '2026-10-19', '2026-11-17'].map((date, i) => ({
     $createdAt: date + 'T12:00:00Z', mostCombinedLast24h: JSON.stringify({ username: i < 2 ? 'alice' : 'bob' }),
   }));
@@ -745,7 +747,7 @@ test('a bear-market question uses two complete 30-day windows and cannot assert 
     question: '@kalerxx66: A czekaj zapytamy naszego mondrale @KrachSmieciuchIndex kto najbardziej zamilkł odkąd jest BESSA',
     calls: [{ name: 'aggregateDatabase', args: { question: 0, table: 'sentiment', operation: 'shareChange', field: 'combinedLeaders' } }],
     statsResponse: () => Response.json({ rows }),
-    replies: [{ ...statsReply, reply: 'Bob przestał pisać, bo stracił pieniądze.' }],
+    replies: [{ ...statsReply, reply: draft }],
   });
   const reads = requests.filter(r => r.url.includes('/tablesdb/'));
   assert.equal(reads.length, 1);
@@ -755,39 +757,38 @@ test('a bear-market question uses two complete 30-day windows and cannot assert 
   assert.match(generations[0].config.systemInstruction, /kto zamilkł/);
   assert.match(generations[1].config.systemInstruction, /Never infer silence/);
   assert.match(generations[1].contents.at(-1).text, /"changePercentagePoints":-100/);
-  assert.match(saved[0].reply, /alice \(2\/2 → 0\/2\)/);
-  assert.match(saved[0].reply, /19\.09\.2026 .*18\.10\.2026 i 19\.10\.2026 .*17\.11\.2026/);
-  assert.doesNotMatch(saved[0].reply, /Bob|stracił|przestał|@/);
+  assert.equal(saved[0].reply, draft);
   assert.equal(posts[0].url, threadUrl + '/345/comments');
   assert.match(logs.join(' '), /"firstRankedDays":2,"secondRankedDays":2/);
 });
 
-test('a single leaderboard cannot establish who went quiet', async t => {
+test('Gemini can explain missing ranking evidence in its own words', async t => {
+  const draft = 'Mam podium, ale z jednego zestawienia nie wyczytam, kto przestał się udzielać.';
   const { saved } = await runMentions(t, {
     question: 'Kto zamilkł ostatnio?',
     calls: [{ name: 'aggregateDatabase', args: { question: 0, table: 'sentiment', operation: 'frequency', field: 'postLeaders', from: '2026-10-01', to: '2026-10-31' } }],
     statsResponse: () => Response.json({ rows: [
       { $createdAt: '2026-10-10T12:00:00Z', mostEntriesLast24h: '{"username":"alice"}' },
     ] }),
-    replies: [{ ...statsReply, reply: 'alice zamilkła' }],
+    replies: [{ ...statsReply, reply: draft }],
   });
-  assert.match(saved[0].reply, /Brakuje mi porównania/);
-  assert.doesNotMatch(saved[0].reply, /alice/);
+  assert.equal(saved[0].reply, draft);
 });
 
-test('a suggested recap editor or model is not evidence of authorship', async t => {
+test('Gemini handles recap authorship uncertainty without a prewritten disclaimer', async t => {
+  const draft = 'Napisów końcowych brak, więc ekipę montażową zostawię w spokoju.';
   const { generations, saved, logs } = await runMentions(t, {
     events: n => [[{ ...n, entry: { ...n.entry, author: { username: 'KrachSmieciuchIndex' }, content: 'Nikt nie pytał, wszyscy dostali - podsumowanie 2026 roku na #gielda.' } }]],
     question: '@KrachSmieciuchIndex: fajne, sam zmontowałeś czy Ci w całości Astra/Claude zmontował, jakie skille?',
-    replies: [{ ...statsReply, reply: 'Skille Claude’a poszły w ruch.' }],
+    replies: [{ ...statsReply, reply: draft }],
   });
   assert.match(generations[1].config.systemInstruction, /suggestion in a question/);
-  assert.match(saved[0].reply, /Nie wiem, kto montował/);
-  assert.doesNotMatch(saved[0].reply, /Claude|Astra/);
+  assert.equal(saved[0].reply, draft);
   assert.match(logs.join(' '), /no tools selected/);
 });
 
-test('a stale US price uses Finnhub once, survives final retries and overwrites model guesses in the thread', async t => {
+test('a stale US price uses Finnhub once and a retry publishes the exact Gemini answer', async t => {
+  const draft = 'Na Finnhubie widzę 113,00 USD za NVDA, czyli +13,00% względem zamknięcia. Odczyt z 18.11.2026 o 12:59.';
   const { generations, posts, saved, requests, logs } = await runMentions(t, {
     question: '@KrachSmieciuchIndex Po ile teraz NVIDIA?',
     calls: [{ name: 'getMarketData', args: { question: 0, instrument: 'NVIDIA' } }],
@@ -802,7 +803,7 @@ test('a stale US price uses Finnhub once, survives final retries and overwrites 
         timestamp: [time - 1800], indicators: { quote: [{ close: [88] }] },
       }] } });
     },
-    replies: [{ ...statsReply, reply: '999 PLN' }],
+    replies: [{ ...statsReply, reply: draft }],
   });
   assert.equal(generations.length, 3);
   assert.deepEqual(generations[1].contents, generations[2].contents);
@@ -818,7 +819,8 @@ test('a stale US price uses Finnhub once, survives final retries and overwrites 
   assert.equal(posts.length, 1);
   assert.equal(posts[0].url, threadUrl + '/345/comments');
   assert.equal(JSON.parse(posts[0].body).data.content, '@user ' + saved[0].reply);
-  assert.match(saved[0].reply, /NVDA: 113,00 USD, \+13,00%.*12:59.*Finnhub/);
+  assert.match(generations[1].contents.at(-1).text, /observedAtWarsaw.*12:59/);
+  assert.equal(saved[0].reply, draft);
 });
 
 test('planner failures cannot turn another symbol or an invalid response into a quote', async t => {
@@ -833,7 +835,41 @@ test('planner failures cannot turn another symbol or an invalid response into a 
   });
   assert.equal(requests.some(r => r.url.includes('/chart/XTB.WA?')), true);
   assert.equal(requests.some(r => r.url.includes('finnhub')), false);
-  assert.equal(posts.length, 1);
-  assert.match(saved[0].reply, /Nie udało mi się zweryfikować/);
+  assert.equal(posts.length, 0);
+  assert.deepEqual(saved, []);
+  assert.match(logs.join(' '), /Skipped unsupported market figures/);
   assert.doesNotMatch(JSON.stringify([logs, generations, saved]), /private diagnostic|PKN.WA|999 USD|test-finnhub/);
+});
+
+for (const available of [true, false]) {
+  test(`a Micron earnings reaction stays conversational when an incidental quote is ${available ? 'available' : 'missing'}`, async t => {
+    const draft = 'W raporcie 39,93 USD zysku na akcję, a na wykresie −6,61%. Najwyraźniej kurs miał własne oczekiwania.';
+    const { generations, posts, saved } = await runMentions(t, {
+      question: '@KrachSmieciuchIndex: Micron, co za śmieciuch. Beat, beat, guidance wyższy a i tak kibel',
+      events: n => [[{ ...n, entry: { ...n.entry, author: { username: 'KrachSmieciuchIndex' },
+        content: 'Wyniki kwartalne. MU (Micron Technology, Inc.) EPS 39.93 (est. 39.39). Reakcja: -6.61%' } }]],
+      calls: [{ name: 'getMarketData', args: { question: 0, instrument: 'Micron' } }],
+      marketResponse: () => available ? Response.json({ chart: { result: [{
+        meta: { symbol: 'MU', currency: 'USD', instrumentType: 'EQUITY', exchangeName: 'NMS', dataGranularity: '1m' },
+        timestamp: [Date.now() / 1000], indicators: { quote: [{ close: [120] }] },
+      }] } }) : new Response(null, { status: 503 }),
+      replies: [{ ...statsReply, reply: draft }],
+    });
+    assert.equal(generations.length, 2);
+    const final = generations[1];
+    assert.match(final.contents.at(-1).text, available ? /"status":"verified"/ : /"status":"unavailable"/);
+    assert.match(final.config.systemInstruction, /incidental lookup fails/);
+    assert.doesNotMatch(final.config.systemInstruction, /Nie udało mi się zweryfikować|Nie mogę otworzyć/);
+    assert.equal(posts.length, 1);
+    assert.equal(JSON.parse(posts[0].body).data.content, '@user ' + draft);
+    assert.equal(saved[0].reply, draft);
+  });
+}
+
+test('a Gemini decision to skip a reaction sends and saves nothing, even after a failed lookup', async t => {
+  const { posts, saved } = await runMentions(t, {
+    question: 'Micron znowu swoje.', calls: [{ name: 'getMarketData', args: { question: 0, instrument: 'Micron' } }],
+    replies: [],
+  });
+  assert.deepEqual([posts, saved], [[], []]);
 });
