@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+const web = (query, question = 0) => ({ name: 'searchWeb', args: { question, query } });
 const threadUrl = 'https://wykop.pl/api/v3/entries-threads/123/comments';
 
 // Run the real entrypoint with isolated SDK stubs and an allowlisted fetch mock.
@@ -13,12 +14,12 @@ async function runMentions(t, {
   comments = [], failures = [], idle = false, noBackupKey = false,
   question, calls, statsResponse, marketResponse, replies = [],
   events, ancestors = [], threadPost, expectPostError = false, detail,
-  earningsRun, useModelOverrides = false, searchFails = false, elapsedOnFailure = 0,
+  earningsRun, useModelOverrides = false, searchFails = false, searchProvider = 'tavily', elapsedOnFailure = 0,
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wykop-mention-routing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of [
-    'market-data.js', 'market-tools.js', 'market-instruments.js',
+    'web-search.js', 'market-data.js', 'market-tools.js', 'market-instruments.js',
     'wykop-threads.js', 'archive-schema.js', 'archive-text.js', 'archive-metrics.js', 'main.js', 'ai-response.js', 'mention-tools.js', 'mention-stats.js', 'public-history.js', 'utils.js',
     'earnings.js', 'earnings-publishing.js', 'earnings-backfill.js', 'sec-filings.js', 'sec-results.js',
   ]) {
@@ -103,7 +104,7 @@ async function runMentions(t, {
     GEMINI_API_KEY: 'test-primary', GEMINI_BACKUP_API_KEY: noBackupKey ? '' : 'test-backup',
     GEMINI_MODEL: useModelOverrides ? 'test-primary-model' : '',
     GEMINI_FALLBACK_MODEL: useModelOverrides ? 'test-fallback-model' : '',
-    SEARCH_PROVIDER: 'tavily', TAVILY_API_KEY: 'test-search', FINNHUB_API_KEY: 'test-finnhub',
+    SEARCH_PROVIDER: searchProvider, TAVILY_API_KEY: 'test-search', BRAVE_API_KEY: 'test-brave', FINNHUB_API_KEY: 'test-finnhub',
   };
   const previousEnv = Object.fromEntries(Object.keys(fakeEnv).map(key => [key, process.env[key]]));
   Object.assign(process.env, fakeEnv);
@@ -194,6 +195,13 @@ async function runMentions(t, {
     if (url === 'https://wykop.pl/api/v3/refresh-token') return Response.json({ data: { token: 'test-token' } });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=1') return Response.json({ data: idle ? [] : first });
     if (url === 'https://wykop.pl/api/v3/notifications/entries?page=2') return Response.json({ data: second });
+    if (url.startsWith('https://api.search.brave.com/res/v1/web/search?')) {
+      return Response.json({ web: { results: [
+        { title: 'Raport', url: 'https://example.com/report', description: '<b>Wyniki</b> ' + 'a'.repeat(900) },
+        { title: 'Invalid URL', url: 'javascript:alert(1)' },
+        { title: 'Credentials', url: 'https://secret@example.com' },
+      ] } });
+    }
     if (url === 'https://api.tavily.com/search') {
       if (searchFails) return new Response(null, { status: 503 });
       return Response.json({ results: [{ title: 'Wyniki', url: 'https://example.com/results', content: 'Dane z raportu.' }] });
@@ -215,7 +223,8 @@ async function runMentions(t, {
 }
 
 test('text-only mentions use Gemini even with OpenRouter explicitly configured', async t => {
-  const { generations, result } = await runMentions(t);
+  const { generations, result, requests } = await runMentions(t);
+  assert.ok(!requests.some(r => r.url.includes('tavily')));
   assert.equal(result.status, 204);
   assert.equal(generations.length, 2);
   assert.ok(generations[0].config.tools[0].functionDeclarations);
@@ -223,7 +232,7 @@ test('text-only mentions use Gemini even with OpenRouter explicitly configured',
   assert.equal(generations[1].model, 'gemini-3.5-flash-lite');
   assert.deepEqual(generations[1].config.tools, [{ urlContext: {} }]);
   const prompt = generations[1].contents.at(-1).text;
-  assert.match(prompt, /Dane z raportu/);
+  assert.doesNotMatch(prompt, /Dane z raportu/);
   assert.match(prompt, /questionToAnswer/);
 });
 
@@ -235,6 +244,7 @@ test('Gemini receives images and YouTube embeds from other comments in the same 
   }] });
   assert.equal(result.status, 204);
   assert.deepEqual(generations.map(({ model }) => model), ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+  assert.ok(!requests.some(r => r.url.includes('tavily')));
   assert.equal(requests.filter(({ url }) => url === 'https://example.com/chart.png').length, 1);
   assert.deepEqual(generations[1].contents, generations[0].contents);
   assert.deepEqual(generations[0].contents[0], {
@@ -275,8 +285,87 @@ test('when the mention time budget expires the next poll can still see the notif
   assert.ok(requests.every(request => request.method !== 'PUT'));
 });
 
+function answerInputs(generation) {
+  return JSON.parse(generation.contents.at(-1).text.split('Wpisy: ').at(-1));
+}
+
+test('a market move can use a focused Tavily search and a quote in one plan, reused on reply retry', async t => {
+  const query = 'Micron earnings guidance November 2026';
+  const draft = 'W raporcie są wyniki, ale sam raport nie wyjaśnia ruchu kursu.';
+  const { generations, requests, logs, saved } = await runMentions(t, {
+    question: '@KrachSmieciuchIndex dlaczego Micron dziś spada?',
+    calls: [web(query), { name: 'getMarketData', args: { question: 0, instrument: 'Micron' } }],
+    failures: [null, apiError(503)],
+    marketResponse: () => Response.json({ chart: { result: [{
+      meta: { symbol: 'MU', currency: 'USD', instrumentType: 'EQUITY', exchangeName: 'NMS', dataGranularity: '1m' },
+      timestamp: [Date.now() / 1000], indicators: { quote: [{ close: [120] }] },
+    }] } }),
+    replies: [{ ...statsReply, reply: draft }],
+  });
+  const searches = requests.filter(r => r.url === 'https://api.tavily.com/search');
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].method, 'POST');
+  assert.equal(searches[0].headers.Authorization, 'Bearer test-search');
+  assert.equal(searches[0].redirect, 'error');
+  assert.ok(searches[0].signal instanceof AbortSignal);
+  assert.deepEqual(JSON.parse(searches[0].body), { query, max_results: 4, search_depth: 'basic' });
+  assert.equal(generations.length, 3);
+  assert.deepEqual(generations[1].contents, generations[2].contents);
+  const [input] = answerInputs(generations[1]);
+  assert.equal(input.marketData[0].status, 'verified');
+  assert.equal(input.searchStatus, 'completed');
+  assert.equal(input.searchResultsRetrievedAt, '2026-11-18T12:00:00.000Z');
+  assert.deepEqual(input.searchResults, [{ title: 'Wyniki', url: 'https://example.com/results', snippet: 'Dane z raportu.' }]);
+  assert.doesNotMatch(logs.join(' '), /test-search|Micron earnings guidance|Dane z raportu/);
+  assert.equal(saved[0].reply, draft);
+});
+
+test('Brave uses the configured key, escapes query terms and only passes bounded public results', async t => {
+  const query = 'S&P 500 zmiany składu';
+  const { requests, generations } = await runMentions(t, {
+    searchProvider: 'brave', question: 'Kto wchodzi do S&P 500?', calls: [web(query)],
+  });
+  assert.ok(!requests.some(r => r.url.includes('tavily')));
+  const brave = requests.find(r => r.url.includes('api.search.brave.com'));
+  assert.equal(new URL(brave.url).searchParams.get('q'), query);
+  assert.equal(brave.headers['X-Subscription-Token'], 'test-brave');
+  assert.equal(brave.redirect, 'error');
+  const [input] = answerInputs(generations[1]);
+  assert.equal(input.searchResults.length, 1);
+  assert.match(input.searchResults[0].snippet, /^Wyniki a/);
+  assert.ok(input.searchResults[0].snippet.length <= 800);
+});
+
+test('duplicate queries share a request and only planned questions receive search evidence', async t => {
+  const { generations, requests } = await runMentions(t, {
+    events: n => [[n, ...['Co słychać w XTB?', 'Dzięki!'].map((content, i) => ({
+      ...n, id: 'event-' + i, comment: { ...n.comment, id: 346 + i, content },
+    }))]],
+    calls: [web('XTB  wyniki'), web('second search for same question'), web('xtb wyniki', 1), web('invalid', 9)],
+  });
+  assert.equal(requests.filter(r => r.url.includes('tavily')).length, 1);
+  const [first, second, third] = answerInputs(generations[1]);
+  assert.equal(first.searchStatus, 'completed');
+  assert.deepEqual(first.searchResults, second.searchResults);
+  assert.equal(third.searchResults, undefined);
+});
+
+test('invalid search arguments never reach a provider or logs', async t => {
+  const { requests, generations, logs } = await runMentions(t, {
+    calls: [web('secret.example.com/path'), web('@secret'), web('secret'.repeat(30)),
+      { name: 'searchWeb', args: { question: 0, query: 'secret', endpoint: 'other' } }],
+  });
+  assert.ok(!requests.some(r => /tavily|brave/.test(r.url)));
+  assert.equal(answerInputs(generations[1])[0].searchResults, undefined);
+  assert.doesNotMatch(logs.join(' '), /secret/);
+});
+
 test('external search failure leaves the model with an explicit empty search result list', async t => {
-  const { generations, result } = await runMentions(t, { searchFails: true });
+  const { generations, result, requests } = await runMentions(t, {
+    searchFails: true, calls: [web('Micron latest earnings')],
+  });
+  assert.equal(requests.filter(r => r.url.includes('tavily')).length, 1);
+  assert.match(generations.at(-1).contents.at(-1).text, /"searchStatus":"failed"/);
   assert.equal(result.status, 204);
   const prompt = generations.at(-1).contents.at(-1).text;
   assert.match(prompt, /"searchResults":\[\]/);
@@ -445,6 +534,26 @@ const statsQuestion = '@KrachSmieciuchIndex ile razy @el_Vladi wygrał ranking w
 const calls = [{ name: 'aggregateDatabase', args: { table: 'sentiment', operation: 'frequency', field: 'postLeaders', question: 0, from: '2026-10-01', to: '2026-10-31', username: 'el_Vladi' } }];
 const statsReply = { questionId: 0, postId: '123', username: 'user', url: 'https://malicious.example', post: 'wrong text', reply: '@el_Vladi wygrał raz.' };
 
+test('a failed search shares the archive deadline but leaves another question and its reply intact', async t => {
+  const { generations, requests, saved } = await runMentions(t, {
+    question: statsQuestion,
+    events: n => [[n, { ...n, id: 'second', comment: { ...n.comment, id: 346, content: 'Co nowego w Micronie?' } }]],
+    calls: [...calls, web('Micron latest news', 1)], searchFails: true,
+    statsResponse: () => Response.json({ rows: [{
+      $createdAt: '2026-10-03T12:00:00Z', mostEntriesLast24h: '{"username":"@vladi_putin","count":12}',
+    }] }),
+    replies: [statsReply],
+  });
+  const read = requests.find(r => r.url.includes('/tablesdb/'));
+  assert.equal(requests.find(r => r.url.includes('tavily')).signal, read.signal);
+  const [archive, news] = answerInputs(generations[1]);
+  assert.equal(archive.searchStatus, undefined);
+  assert.match(JSON.stringify(archive.indexStats), /"wins":1/);
+  assert.equal(news.searchStatus, 'failed');
+  assert.deepEqual(news.indexStats, []);
+  assert.equal(saved.length, 1);
+});
+
 test('statistics use only anonymous projected GETs and the final generation has only URL context', async t => {
   const { generations, requests, saved, result } = await runMentions(t, {
     question: statsQuestion, calls,
@@ -459,12 +568,13 @@ test('statistics use only anonymous projected GETs and the final generation has 
   assert.equal(generations.length, 2);
   const [plan, final] = generations;
   assert.deepEqual(plan.config.tools[0].functionDeclarations.map(d => d.name),
-    ['describeDatabase', 'queryDatabase', 'aggregateDatabase', 'resolveInstrument', 'getMarketData', 'getPriceHistory']);
+    ['describeDatabase', 'queryDatabase', 'aggregateDatabase', 'resolveInstrument', 'getMarketData', 'getPriceHistory', 'searchWeb']);
   assert.equal(plan.config.httpOptions.timeout, 10_000);
   assert.doesNotMatch(plan.contents, /malicious comment|example.com|test-appwrite/);
   assert.deepEqual(final.config.tools, [{ urlContext: {} }]);
   assert.match(final.contents.at(-1).text, /"wins":1/);
-  assert.match(final.contents.at(-1).text, /Dane z raportu/);
+  assert.doesNotMatch(final.contents.at(-1).text, /Dane z raportu/);
+  assert.ok(!requests.some(r => r.url.includes('tavily')));
   assert.doesNotMatch(JSON.stringify(generations), /private field|should not be sent|test-appwrite|test-wykop|test-search/);
   const reads = requests.filter(r => new URL(r.url).origin === 'https://fra.cloud.appwrite.io');
   assert.equal(reads.length, 1);
@@ -521,6 +631,7 @@ test('planning has a separate attempt limit and leaves time for the normal reply
   assert.equal(result.status, 204);
   assert.deepEqual(generations.map(g => g.config.httpOptions.timeout), [10_000, 10_000, 45_000]);
   assert.equal(requests.filter(r => r.url.includes('/tablesdb/')).length, 0);
+  assert.ok(!requests.some(r => r.url.includes('tavily')));
   assert.match(generations[2].contents.at(-1).text, /"indexStats":\[\]/);
 });
 

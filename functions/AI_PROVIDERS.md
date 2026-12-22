@@ -144,8 +144,8 @@ A completed lookup can have insufficient coverage for a comparison.
 
 ### Access and cost
 
-- Gemini decides whether to look up history from each batch's first six
-  nonblank questions (800 characters each), their authors and today's date.
+- Gemini plans archive, market and web lookups from each batch's first six
+  eligible questions (800 characters each), their authors and today's date.
   Subscription opt-outs skip planning. Thread content, search results and
   attachments only enter the answer step. Ordinary questions can skip reads.
 - Each eligible batch typically uses one additional Gemini request, even
@@ -174,7 +174,7 @@ A completed lookup can have insufficient coverage for a comparison.
 ## Market data in mention replies
 
 The same Gemini planning request offers three market tools alongside the
-three archive tools. A question can request two operations, for example
+three archive tools and `searchWeb`. A question can request two operations, for example
 one month of returns for each of AMD and Nvidia. Market lookups run in
 parallel with public archive reads. They share the four-operation batch
 limit and eight-second deadline. No extra model round trip is required.
@@ -301,9 +301,23 @@ Reference: [Appwrite non-interactive CLI deployments](https://appwrite.io/docs/t
 
 ## Search, attachments, and response handling
 
-- `wykop-post` uses Tavily or Brave for general questions and news. Recognized
-  current-price questions skip that search. Market tools fetch their own
-  evidence. Paid Google Search grounding remains off.
+- Gemini can request `searchWeb` for news, company developments and other
+  current facts. For questions about why a price moved, the planner is asked
+  to combine `getMarketData` and `searchWeb`. It should skip web search for
+  banter, reactions, archive questions, quotes or returns alone, and questions
+  answered by a supplied link or attachment. If planning fails or omits
+  `searchWeb`, the bot makes no web search. Google Search grounding stays off.
+- The bot sends the planner's query (up to 160 characters) to Tavily using
+  `TAVILY_API_KEY` by default. Set `SEARCH_PROVIDER=brave` and `BRAVE_API_KEY`
+  to use Brave instead. Each question can request one search. Identical
+  queries share a request within a batch. Search runs alongside archive and
+  market lookups within the same four-call limit and eight-second deadline.
+  It adds no Gemini turn. Reply retries reuse the results.
+- Each requesting question receives a status and up to four titles, URLs and
+  short snippets. Failed searches leave an empty result list. Gemini should
+  check dates, attribute news and avoid inferring causation from timing alone.
+  Quotes still require verified market data and index history requires archive
+  evidence.
 - Photos, YouTube embeds, and user-supplied HTTP URLs retain Gemini attachment
   and URL-context processing. Supported attachments elsewhere in the fetched
   thread are still included when the mentioning comment itself has no media.
