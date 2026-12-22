@@ -27,8 +27,19 @@ export function validateSearchCall({ args }, questions) {
 }
 
 const maxResults = 4;
-const clean = (s, limit) => typeof s === 'string'
-  ? s.slice(0, limit).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim() : '';
+
+function clean(value, limit) {
+  if (typeof value !== 'string') return '';
+  // Strip complete tags and escape every remaining bracket, including tags
+  // cut by the input limit. Preserve comparisons such as "EPS < 5, sales > 10".
+  return value.slice(0, limit)
+    .replace(/<\/?[a-z][^<>]*>|[<>]/gi, token => {
+      if (token === '<') return '&lt;';
+      if (token === '>') return '&gt;';
+      return ' ';
+    })
+    .replace(/\s+/g, ' ').trim().slice(0, limit);
+}
 
 function projectResults(items, brave) {
   if (!Array.isArray(items)) throw new Error('Invalid search results');

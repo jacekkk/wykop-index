@@ -198,6 +198,11 @@ async function runMentions(t, {
     if (url.startsWith('https://api.search.brave.com/res/v1/web/search?')) {
       return Response.json({ web: { results: [
         { title: 'Raport', url: 'https://example.com/report', description: '<b>Wyniki</b> ' + 'a'.repeat(900) },
+        {
+          title: 'Prognoza <strong>EPS</strong> <script',
+          url: 'https://example.com/forecast',
+          description: 'EPS < 5 USD, przychody > 10 mln USD. ' + 'x'.repeat(760) + '<strong>prognoza</strong>',
+        },
         { title: 'Invalid URL', url: 'javascript:alert(1)' },
         { title: 'Credentials', url: 'https://secret@example.com' },
       ] } });
@@ -326,14 +331,23 @@ test('Brave uses the configured key, escapes query terms and only passes bounded
     searchProvider: 'brave', question: 'Kto wchodzi do S&P 500?', calls: [web(query)],
   });
   assert.ok(!requests.some(r => r.url.includes('tavily')));
-  const brave = requests.find(r => r.url.includes('api.search.brave.com'));
-  assert.equal(new URL(brave.url).searchParams.get('q'), query);
+  const brave = requests.find(r => new URL(r.url).origin === 'https://api.search.brave.com');
+  assert.ok(brave);
+  const endpoint = new URL(brave.url);
+  assert.equal(endpoint.pathname, '/res/v1/web/search');
+  assert.equal(endpoint.searchParams.get('q'), query);
   assert.equal(brave.headers['X-Subscription-Token'], 'test-brave');
   assert.equal(brave.redirect, 'error');
   const [input] = answerInputs(generations[1]);
-  assert.equal(input.searchResults.length, 1);
-  assert.match(input.searchResults[0].snippet, /^Wyniki a/);
-  assert.ok(input.searchResults[0].snippet.length <= 800);
+  assert.equal(input.searchResults.length, 2);
+  const [report, forecast] = input.searchResults;
+  assert.match(report.snippet, /^Wyniki a/);
+  assert.match(forecast.title, /^Prognoza EPS /);
+  assert.match(forecast.snippet, /^EPS &lt; 5 USD, przychody &gt; 10 mln USD/);
+  for (const { title, snippet } of input.searchResults) {
+    assert.doesNotMatch(title + snippet, /[<>]/);
+    assert.ok(title.length <= 200 && snippet.length <= 800);
+  }
 });
 
 test('duplicate queries share a request and only planned questions receive search evidence', async t => {
