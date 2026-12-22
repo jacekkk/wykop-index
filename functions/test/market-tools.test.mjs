@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveInstrument } from '../wykop-post/src/market-instruments.js';
 import { getMarketData, getPriceHistory, marketReader } from '../wykop-post/src/market-data.js';
-import { applyCurrentQuoteGuard, isCurrentPriceQuestion, validateMarketCall } from '../wykop-post/src/market-tools.js';
+import { hasUnsupportedMarketFigures, isCurrentPriceQuestion, validateMarketCall } from '../wykop-post/src/market-tools.js';
 import { addMentionStats } from '../wykop-post/src/mention-tools.js';
 
 const now = Date.parse('2026-12-17T16:00:00Z');
@@ -205,11 +205,11 @@ test('threads share reads per execution but only their own verified results reac
     deadline: Date.now() + 5000, log: message => logs.push(message),
   });
   assert.equal(requests.length, 1);
-  const replies = notifications.map(n => applyCurrentQuoteGuard({ reply: '999 USD' }, n).reply);
-  assert.match(replies[0], /XTB.WA: 111,00 PLN/);
-  assert.equal(replies[0], replies[1]);
-  assert.match(replies[2], /ticker i giełdę/);
-  assert.equal(replies[3], '999 USD');
+  assert.equal(hasUnsupportedMarketFigures('Szczur po 111,00 PLN.', notifications[0]), false);
+  assert.equal(hasUnsupportedMarketFigures('Widzę 111 zł.', notifications[1]), false);
+  assert.equal(hasUnsupportedMarketFigures('Za Lenovo płacą 111 PLN.', notifications[2]), true);
+  assert.equal(hasUnsupportedMarketFigures('Chodzi o akcje w Hongkongu?', notifications[2]), false);
+  assert.equal(notifications[3].marketData, undefined);
   assert.doesNotMatch(logs.join(' '), /szczur|XTB|Lenovo/);
 });
 
@@ -225,7 +225,8 @@ test('a failed plan still permits an explicit quote lookup, errors never reach W
   });
   assert.equal(n.marketData[0].status, 'unavailable');
   assert.doesNotMatch(JSON.stringify([logs, n]), /private/);
-  assert.match(applyCurrentQuoteGuard({ reply: '999 USD' }, n).reply, /Nie udało mi się/);
+  assert.equal(hasUnsupportedMarketFigures('999 USD', n), true);
+  assert.equal(hasUnsupportedMarketFigures('Kursu szczura nie widzę. Dziś się schował.', n), false);
 });
 
 test('a bare follow-up can use a single direct parent instrument, never one from a sibling', async t => {
@@ -245,22 +246,52 @@ test('a bare follow-up can use a single direct parent instrument, never one from
   });
   assert.equal(requests.length, 1);
   assert.match(requests[0], /chart\/XTB.WA\?/);
-  assert.match(applyCurrentQuoteGuard({}, sample).reply, /XTB.WA: 92,00 PLN/);
-  assert.match(applyCurrentQuoteGuard({}, other).reply, /ticker i giełdę/);
+  assert.equal(hasUnsupportedMarketFigures('Teraz 92,00 PLN.', sample), false);
+  assert.equal(hasUnsupportedMarketFigures('Teraz 92,00 PLN.', other), true);
+  assert.equal(hasUnsupportedMarketFigures('O jaką spółkę pytasz?', other), false);
 });
 
-test('a return comparison uses matching dates, suppresses model guesses and leaves ordinary news questions alone', async () => {
-  const facts = await getPriceHistory(nvda, '1w', async () => daily(), now);
-  const a = { ...nvda, ...facts, name: 'getPriceHistory', status: 'verified' };
-  const b = { ...a, symbol: 'AMD', returnPct: 15, latest: { ...a.latest, price: 115 } };
-  const n = { questionToAnswer: 'Co bardziej urosło przez tydzień AMD czy Nvidia?', marketData: [a, b] };
-  const guessed = { reply: '999 USD' };
-  const reply = applyCurrentQuoteGuard(guessed, n).reply;
-  assert.match(reply, /^NVDA wypada lepiej o 5,00 pkt proc/);
-  assert.doesNotMatch(reply, /999/);
-  b.latest.date = '2026-12-14';
-  assert.doesNotMatch(applyCurrentQuoteGuard(guessed, n).reply, /wypada lepiej/);
-  for (const text of ['Co oznacza ATH?', 'Kto publikuje wyniki po sesji?', 'Jaka jest cena docelowa XTB?']) {
-    assert.equal(applyCurrentQuoteGuard(guessed, { questionToAnswer: text }), guessed);
+for (const aligned of [true, false]) {
+  test(`the model gets a return comparison only for aligned daily series (aligned=${aligned})`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const n = { questionToAnswer: 'Co bardziej urosło przez tydzień AMD czy Nvidia?' };
+    t.mock.method(globalThis, 'fetch', async url => {
+      const response = daily();
+      if (url.includes('/AMD?')) {
+        const chart = response.chart.result[0];
+        chart.meta.symbol = 'AMD';
+        chart.indicators.quote[0].close[2] = 115;
+        if (!aligned) chart.timestamp[2] -= day;
+      }
+      return Response.json(response);
+    });
+    await addMentionStats([n], {
+      plan: async () => [history('Nvidia', '1w'), history('AMD', '1w')],
+      deadline: now + 5000, log: () => {},
+    });
+    assert.deepEqual(n.returnComparison, aligned
+      ? { first: 'NVDA', second: 'AMD', firstMinusSecondPercentagePoints: 5 } : undefined);
+    assert.equal(hasUnsupportedMarketFigures('Nvidia wygrała o 5 pkt proc.', n), !aligned);
+    assert.equal(hasUnsupportedMarketFigures('Nvidia wygrała o 50 pkt proc.', n), true);
+    assert.equal(hasUnsupportedMarketFigures('NVDA +20%, AMD +15%.', n), false);
+    assert.equal(hasUnsupportedMarketFigures('AMD -15%.', n), true);
+    assert.equal(hasUnsupportedMarketFigures('Widziałem kurs 999 USD.', n), true);
+  });
+}
+
+test('quote validation accepts Polish formatting and rejects unsupported currency, price and change', () => {
+  const n = { questionToAnswer: 'Po ile teraz BTC?', marketData: [{
+    name: 'getMarketData', status: 'verified', currency: 'USD', price: 45142.234, changePct: -2.678,
+  }] };
+  for (const text of [
+    'Bitcoin po 45 142,23 USD (−2,68%) według Yahoo Finance, 21.12.2026 o 10:51.',
+    'O 10:51 widzę $45142.234, zmiana przez 24 h to −2,678%.',
+    'To opóźnione notowanie, nie mam świeższego.',
+  ]) assert.equal(hasUnsupportedMarketFigures(text, n), false, text);
+  for (const text of ['999', '45 142,23 USDT', '45142 zł', '$999', '999,00 USD', 'Kurs to 999.', '+2,68%']) {
+    assert.equal(hasUnsupportedMarketFigures(text, n), true, text);
+  }
+  for (const questionToAnswer of ['Co oznacza ATH?', 'Kto publikuje wyniki po sesji?', 'Jaka jest cena docelowa XTB?']) {
+    assert.equal(hasUnsupportedMarketFigures('Sprawdź raport za 2025 rok.', { questionToAnswer }), false);
   }
 });
