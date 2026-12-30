@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "test": "node --test",
@@ -19,7 +19,7 @@
     "deploy:post": "wrangler deploy --config wrangler.post.jsonc"
   },
   "devDependencies": {
-    "miniflare": "5.20261117.0-beta",
-    "wrangler": "^4.0.0"
+    "miniflare": "5.20261217.1",
+    "wrangler": "^4.177.0"
   }
 }
