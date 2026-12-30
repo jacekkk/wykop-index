@@ -56,7 +56,7 @@ it on a command line. A local `.dev.vars` file is ignored by Git.
 
 ## Test and bundle
 
-Requirements: Node.js 22 or newer, npm, and a Cloudflare account with Workers
+Requirements: Node.js 22.19.0 or newer, npm, and a Cloudflare account with Workers
 permissions. Wrangler 4 is included as a development dependency and locked in
 `package-lock.json`. Index retries use one SQLite-backed Durable Object per UTC
 date. The existing binding and class migration remain in `wrangler.jsonc`.
